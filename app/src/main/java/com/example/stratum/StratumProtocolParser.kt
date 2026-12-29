@@ -12,6 +12,7 @@ import kotlin.math.floor
  */
 object StratumProtocolParser {
     const val MAX_LINE_LENGTH_BYTES = 64 * 1024 // 64 KB cap against malicious responses
+    const val USER_AGENT = "SatoshiMiner-Android/1.0"
 
     private val moshi: Moshi = Moshi.Builder().build()
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(
@@ -40,6 +41,13 @@ object StratumProtocolParser {
             val raw: String
         ) : IncomingMessage()
 
+        data class SetExtranonce(
+            val extranonce1: String,
+            val extranonce2Size: Int,
+            val paddedOddLength: Boolean,
+            val raw: String
+        ) : IncomingMessage()
+
         data class Notify(
             val jobId: String,
             val prevHash: String,
@@ -53,11 +61,26 @@ object StratumProtocolParser {
             val raw: String
         ) : IncomingMessage()
 
+        data class ServerRequest(
+            val id: Long,
+            val method: String,
+            val raw: String
+        ) : IncomingMessage()
+
+        data class ShowMessage(
+            val message: String,
+            val raw: String
+        ) : IncomingMessage()
+
         data class Unknown(val method: String?, val id: Long?, val raw: String) : IncomingMessage()
-        data class Invalid(val reason: String, val raw: String = "") : IncomingMessage()
+        data class Invalid(
+            val reason: String,
+            val raw: String = "",
+            val matchedId: Long? = null
+        ) : IncomingMessage()
     }
 
-    fun buildSubscribe(id: Long, userAgent: String = "SatoshiMiner-Android/1.0"): String {
+    fun buildSubscribe(id: Long, userAgent: String = USER_AGENT): String {
         return """{"id":$id,"method":"mining.subscribe","params":["${escapeJson(userAgent)}"]}"""
     }
 
@@ -76,11 +99,36 @@ object StratumProtocolParser {
         return """{"id":$id,"method":"mining.submit","params":["${escapeJson(worker)}","${escapeJson(jobId)}","${escapeJson(extranonce2)}","${escapeJson(nTime)}","${escapeJson(nonceHex)}"]}"""
     }
 
-    fun parseLine(rawLine: String, subscribeId: Long? = null): IncomingMessage {
+    fun buildResultResponse(id: Long, resultJsonLiteral: String): String {
+        return """{"id":$id,"result":$resultJsonLiteral,"error":null}"""
+    }
+
+    /**
+     * Quick check to extract a JSON-RPC `id` from a raw line without throwing, used so the client
+     * can always log `SUBSCRIBE_RESPONSE_RECEIVED` before validating `result`.
+     */
+    fun peekRpcId(rawLine: String): Long? {
+        val trimmed = rawLine.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty() || trimmed.length > MAX_LINE_LENGTH_BYTES) return null
+        val json = try {
+            mapAdapter.fromJson(trimmed)
+        } catch (_: Exception) {
+            return null
+        } ?: return null
+        val method = (json["method"] as? String)?.takeIf { it.isNotBlank() }
+        if (method != null) return null
+        return parseRpcId(json["id"])
+    }
+
+    fun parseLine(
+        rawLine: String,
+        subscribeId: Long? = null,
+        sensitiveValues: List<String> = emptyList()
+    ): IncomingMessage {
         if (rawLine.length > MAX_LINE_LENGTH_BYTES) {
             return IncomingMessage.Invalid(
                 reason = "Stratum message exceeded 64 KB safety limit",
-                raw = sanitizeForLog(rawLine, 120)
+                raw = sanitizeForLog(rawLine, 120, sensitiveValues)
             )
         }
         val trimmed = rawLine.trim().removePrefix("\uFEFF")
@@ -93,23 +141,35 @@ object StratumProtocolParser {
         } catch (e: Exception) {
             return IncomingMessage.Invalid(
                 reason = "Malformed JSON: ${e.message}",
-                raw = sanitizeForLog(trimmed)
+                raw = sanitizeForLog(trimmed, sensitiveValues = sensitiveValues)
             )
         } ?: return IncomingMessage.Invalid(
             reason = "JSON decoded to null",
-            raw = sanitizeForLog(trimmed)
+            raw = sanitizeForLog(trimmed, sensitiveValues = sensitiveValues)
         )
 
         val method = (json["method"] as? String)?.takeIf { it.isNotBlank() }
         val id = parseRpcId(json["id"])
         val params = json["params"] as? List<*>
-        val safeRaw = sanitizeForLog(trimmed)
+        val safeRaw = sanitizeForLog(trimmed, sensitiveValues = sensitiveValues)
 
-        // Distinguish server notifications (method present) from RPC responses (id present, no method).
+        // Distinguish server notifications/requests (method present) from RPC responses (id present, no method).
         if (method != null) {
             return when (method) {
                 "mining.set_difficulty" -> parseSetDifficulty(params, safeRaw)
+                "mining.set_extranonce" -> parseSetExtranonce(params, safeRaw)
                 "mining.notify" -> parseNotify(params, safeRaw)
+                "client.show_message" -> {
+                    val msg = params?.firstOrNull()?.toString()?.trim().orEmpty()
+                    IncomingMessage.ShowMessage(sanitizeForLog(msg, 200, sensitiveValues), safeRaw)
+                }
+                "mining.ping", "client.get_version" -> {
+                    if (id != null) {
+                        IncomingMessage.ServerRequest(id, method, safeRaw)
+                    } else {
+                        IncomingMessage.Unknown(method, null, safeRaw)
+                    }
+                }
                 else -> IncomingMessage.Unknown(method, id, safeRaw)
             }
         }
@@ -151,12 +211,14 @@ object StratumProtocolParser {
         val list = result as? List<*>
             ?: return IncomingMessage.Invalid(
                 reason = "Invalid mining.subscribe result format (expected array, got ${result?.javaClass?.simpleName ?: "null"})",
-                raw = safeRaw
+                raw = safeRaw,
+                matchedId = id
             )
         if (list.size < 3) {
             return IncomingMessage.Invalid(
                 reason = "mining.subscribe result requires 3 items [subscriptions, extranonce1, extranonce2_size] (got ${list.size})",
-                raw = safeRaw
+                raw = safeRaw,
+                matchedId = id
             )
         }
 
@@ -164,59 +226,80 @@ object StratumProtocolParser {
         if (subscriptionsRaw != null && subscriptionsRaw !is List<*>) {
             return IncomingMessage.Invalid(
                 reason = "Invalid result[0] subscriptions field (expected array or null, got ${subscriptionsRaw.javaClass.simpleName})",
-                raw = safeRaw
+                raw = safeRaw,
+                matchedId = id
             )
         }
-        val subscriptions = extractSubscriptionLabels(subscriptionsRaw as? List<*>)
+        val subscriptions = extractSubscriptionLabels(subscriptionsRaw)
 
-        val rawEx1Value = list[1]
-        if (rawEx1Value !is String) {
-            return IncomingMessage.Invalid(
-                reason = "Invalid extranonce1 at result[1] (expected hex string, got ${rawEx1Value?.javaClass?.simpleName ?: "null"})",
-                raw = safeRaw
-            )
-        }
-        val trimmedEx1 = rawEx1Value.trim()
-        val unprefixedEx1 = if (trimmedEx1.startsWith("0x", ignoreCase = true)) {
-            trimmedEx1.substring(2)
-        } else {
-            trimmedEx1
-        }
-        val normalizedEx1 = HexUtils.normalizeHexString(trimmedEx1, padOddLength = true)
+        val ex1Parsed = parseExtranonce1(list[1], "result[1]")
             ?: return IncomingMessage.Invalid(
-                reason = "extranonce1 is not valid hex (result[1]='${sanitizeForLog(trimmedEx1, 64)}')",
-                raw = safeRaw
+                reason = describeInvalidExtranonce1(list[1], "result[1]"),
+                raw = safeRaw,
+                matchedId = id
             )
-        val paddedOdd = unprefixedEx1.length % 2 != 0
 
-        val ex2Number = list[2] as? Number
+        val extranonce2Size = parseExtranonce2Size(list[2])
             ?: return IncomingMessage.Invalid(
-                reason = "Invalid extranonce2_size at result[2] (expected integer, got ${list[2]?.javaClass?.simpleName ?: "null"})",
-                raw = safeRaw
+                reason = "Invalid extranonce2_size at result[2] (expected integer 1..16, got ${list[2]})",
+                raw = safeRaw,
+                matchedId = id
             )
-        val ex2Double = ex2Number.toDouble()
-        if (!ex2Double.isFinite() || floor(ex2Double) != ex2Double) {
-            return IncomingMessage.Invalid(
-                reason = "extranonce2_size at result[2] must be an integer (got $ex2Number)",
-                raw = safeRaw
-            )
-        }
-        val extranonce2Size = ex2Double.toInt()
-        if (extranonce2Size !in 1..16) {
-            return IncomingMessage.Invalid(
-                reason = "Unsupported extranonce2_size: $extranonce2Size (expected 1..16)",
-                raw = safeRaw
-            )
-        }
 
         return IncomingMessage.SubscribeResponse(
             id = id,
             subscriptions = subscriptions,
-            extranonce1 = normalizedEx1,
+            extranonce1 = ex1Parsed.first,
             extranonce2Size = extranonce2Size,
-            paddedOddLength = paddedOdd,
+            paddedOddLength = ex1Parsed.second,
             raw = safeRaw
         )
+    }
+
+    private fun parseSetExtranonce(params: List<*>?, safeRaw: String): IncomingMessage {
+        if (params == null || params.size < 2) {
+            return IncomingMessage.Invalid("mining.set_extranonce requires 2 parameters", safeRaw)
+        }
+        val ex1Parsed = parseExtranonce1(params[0], "params[0]")
+            ?: return IncomingMessage.Invalid(describeInvalidExtranonce1(params[0], "params[0]"), safeRaw)
+        val ex2Size = parseExtranonce2Size(params[1])
+            ?: return IncomingMessage.Invalid("Invalid extranonce2_size in mining.set_extranonce: ${params[1]}", safeRaw)
+        return IncomingMessage.SetExtranonce(
+            extranonce1 = ex1Parsed.first,
+            extranonce2Size = ex2Size,
+            paddedOddLength = ex1Parsed.second,
+            raw = safeRaw
+        )
+    }
+
+    /** Returns `(normalizedHex, paddedOddLength)` or `null` if invalid. */
+    private fun parseExtranonce1(rawValue: Any?, fieldName: String): Pair<String, Boolean>? {
+        if (rawValue !is String) return null
+        val trimmed = rawValue.trim()
+        val unprefixed = if (trimmed.startsWith("0x", ignoreCase = true)) {
+            trimmed.substring(2)
+        } else {
+            trimmed
+        }
+        val normalized = HexUtils.normalizeHexString(trimmed, padOddLength = true) ?: return null
+        val paddedOdd = unprefixed.length % 2 != 0
+        return normalized to paddedOdd
+    }
+
+    private fun describeInvalidExtranonce1(rawValue: Any?, fieldName: String): String {
+        return if (rawValue !is String) {
+            "Invalid extranonce1 at $fieldName (expected hex string, got ${rawValue?.javaClass?.simpleName ?: "null"})"
+        } else {
+            "extranonce1 is not valid hex ($fieldName='${sanitizeForLog(rawValue.trim(), 64)}')"
+        }
+    }
+
+    private fun parseExtranonce2Size(rawValue: Any?): Int? {
+        val number = rawValue as? Number ?: return null
+        val d = number.toDouble()
+        if (!d.isFinite() || floor(d) != d) return null
+        val value = d.toInt()
+        return if (value in 1..16) value else null
     }
 
     private fun extractSubscriptionLabels(list: List<*>?): List<String> {
@@ -336,15 +419,24 @@ object StratumProtocolParser {
         }
     }
 
-    fun sanitizeForLog(raw: String, maxChars: Int = 240): String {
-        val singleLine = raw
+    fun sanitizeForLog(
+        raw: String,
+        maxChars: Int = 240,
+        sensitiveValues: List<String> = emptyList()
+    ): String {
+        var cleaned = raw
             .replace("\r", " ")
             .replace("\n", " ")
             .trim()
-        return if (singleLine.length > maxChars) {
-            singleLine.take(maxChars) + "..."
+        for (secret in sensitiveValues) {
+            if (secret.length >= 2 && secret != "x") {
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+            }
+        }
+        return if (cleaned.length > maxChars) {
+            cleaned.take(maxChars) + "..."
         } else {
-            singleLine
+            cleaned
         }
     }
 

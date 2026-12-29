@@ -246,14 +246,102 @@ class StratumProtocolTest {
 
             val allLogs = client.logs.value.joinToString("\n") { it.message }
             assertTrue(allLogs.contains("SUBSCRIBE_SENT"))
+            assertTrue(allLogs.contains("SUBSCRIBE_RESPONSE_RECEIVED"))
             assertTrue(allLogs.contains("SUBSCRIBE_SUCCESS"))
-            assertTrue(allLogs.contains("EXTRANONCE1_RECEIVED"))
+            assertTrue(allLogs.contains("EXTRANONCE_VALIDATED"))
             assertTrue(allLogs.contains("AUTHORIZE_SENT"))
             assertTrue(allLogs.contains("AUTHORIZE_SUCCESS"))
             assertTrue(allLogs.contains("MINING_JOB_RECEIVED"))
             assertTrue(allLogs.contains("SHARE_SUBMITTED"))
             assertTrue(allLogs.contains("SHARE_ACCEPTED"))
             assertFalse("Password must NEVER appear in logs", allLogs.contains(secretPassword))
+        } finally {
+            client.disconnect()
+            scope.cancel()
+            serverSocket.close()
+        }
+    }
+
+    @Test
+    fun `parses mining_set_extranonce, client_show_message, mining_ping, and redacts secrets`() {
+        val setEx = StratumProtocolParser.parseLine(
+            """{"id":null,"method":"mining.set_extranonce","params":["0a1b2c3d",8]}"""
+        ) as StratumProtocolParser.IncomingMessage.SetExtranonce
+        assertEquals("0a1b2c3d", setEx.extranonce1)
+        assertEquals(8, setEx.extranonce2Size)
+
+        val ping = StratumProtocolParser.parseLine(
+            """{"id":9,"method":"mining.ping","params":[]}"""
+        ) as StratumProtocolParser.IncomingMessage.ServerRequest
+        assertEquals(9L, ping.id)
+        assertEquals("mining.ping", ping.method)
+
+        val msg = StratumProtocolParser.parseLine(
+            """{"id":null,"method":"client.show_message","params":["Welcome miner"]}"""
+        ) as StratumProtocolParser.IncomingMessage.ShowMessage
+        assertEquals("Welcome miner", msg.message)
+
+        val redacted = StratumProtocolParser.sanitizeForLog(
+            """{"error":"bad secretPass123"}""",
+            sensitiveValues = listOf("secretPass123")
+        )
+        assertFalse(redacted.contains("secretPass123"))
+        assertTrue(redacted.contains("[REDACTED]"))
+    }
+
+    @Test
+    fun `invalid subscribe response logs raw response, fails fast, and never sends authorize`() = runBlocking {
+        val serverSocket = ServerSocket(0)
+        val port = serverSocket.localPort
+        var sawAuthorize = false
+
+        val serverThread = Thread {
+            serverSocket.accept().use { client ->
+                val reader = BufferedReader(InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))
+                val writer = BufferedWriter(OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8))
+                val subLine = reader.readLine() ?: return@use
+                if (subLine.contains("mining.subscribe")) {
+                    writer.write("""{"id":1,"result":[[["mining.notify","s1"]],"not-hex!",4],"error":null}""" + "\n")
+                    writer.flush()
+                }
+                val nextLine = try {
+                    reader.readLine()
+                } catch (_: Exception) {
+                    null
+                }
+                if (nextLine != null && nextLine.contains("mining.authorize")) {
+                    sawAuthorize = true
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = StratumClient(scope, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
+        try {
+            client.connect(
+                StratumEndpoint(
+                    host = "127.0.0.1",
+                    port = port,
+                    useTls = false,
+                    worker = "testworker.r1",
+                    password = "x"
+                )
+            )
+            var waited = 0
+            while (client.logs.value.none { it.message.contains("SUBSCRIBE_PARSE_FAILED") } && waited < 50) {
+                delay(50)
+                waited++
+            }
+            val allLogs = client.logs.value.joinToString("\n") { it.message }
+            assertTrue(allLogs.contains("SUBSCRIBE_SENT"))
+            assertTrue(allLogs.contains("SUBSCRIBE_RESPONSE_RECEIVED"))
+            assertTrue(allLogs.contains("SUBSCRIBE_PARSE_FAILED"))
+            assertTrue(allLogs.contains("not-hex!"))
+            assertFalse(allLogs.contains("AUTHORIZE_SENT"))
+            assertFalse("Must not send mining.authorize after invalid subscribe", sawAuthorize)
+            assertNull(client.currentJob.value)
         } finally {
             client.disconnect()
             scope.cancel()

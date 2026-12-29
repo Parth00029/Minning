@@ -11,13 +11,16 @@ import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +33,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -44,9 +48,10 @@ data class StratumEndpoint(
 )
 
 /**
- * Modular Stratum V1 network client supporting TCP and verified TLS (with SNI + hostname check),
- * reliable newline-delimited JSON-RPC framing, per-session extranonce isolation, automatic
- * exponential-backoff reconnection, RTT latency tracking, and real share submission.
+ * Modular Stratum V1 network client supporting TCP and verified TLS (with SNI, certificate, and
+ * hostname checks), reliable newline-delimited JSON-RPC framing, strict staged handshake logging,
+ * per-session extranonce isolation, automatic exponential-backoff reconnection, RTT latency
+ * tracking, and real share submission.
  */
 class StratumClient(
     private val scope: CoroutineScope,
@@ -167,6 +172,20 @@ class StratumClient(
                     sessionEstablishedCleanly = openAndRunSession(target, connEpoch, thisSessionEpoch)
                     if (sessionEstablishedCleanly) {
                         backoffMs = 2_000L
+                    }
+                } catch (e: SocketTimeoutException) {
+                    val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
+                    if (!activeDisconnect) {
+                        val msg = "Read/connect timeout: ${e.message ?: "no data received within ${readTimeoutMs / 1000}s"}"
+                        _lastError.value = msg
+                        appendLog("ERR", "CONNECTION_CLOSED $msg")
+                    }
+                } catch (e: SSLException) {
+                    val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
+                    if (!activeDisconnect) {
+                        val msg = "TLS error: ${e.message ?: e.javaClass.simpleName}"
+                        _lastError.value = msg
+                        appendLog("ERR", "CONNECTION_CLOSED $msg")
                     }
                 } catch (e: Exception) {
                     val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
@@ -296,11 +315,14 @@ class StratumClient(
         val finalSocket: Socket = if (target.useTls) {
             val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
             val sslSocket = sslFactory.createSocket(rawSocket, target.host, target.port, true) as SSLSocket
-            // Configure explicit SNI and HTTPS hostname verification for Stratum TLS endpoints (e.g. Braiins Pool)
             val sslParams = sslSocket.sslParameters
             sslParams.endpointIdentificationAlgorithm = "HTTPS"
             if (!isIpLiteral(target.host)) {
-                sslParams.serverNames = listOf(SNIHostName(target.host))
+                try {
+                    sslParams.serverNames = listOf(SNIHostName(target.host))
+                } catch (_: IllegalArgumentException) {
+                    // Proceed with default hostname verification if SNI hostname syntax rejected
+                }
             }
             sslSocket.sslParameters = sslParams
             sslSocket.startHandshake()
@@ -310,9 +332,15 @@ class StratumClient(
                 sslSocket.close()
                 throw SecurityException("TLS hostname verification failed for ${target.host}")
             }
+            val certSummary = try {
+                val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
+                leaf?.subjectX500Principal?.name?.take(80) ?: "verified"
+            } catch (_: Exception) {
+                "verified"
+            }
             appendLog(
                 "SYS",
-                "TLS_CONNECTED ${target.host}:${target.port} protocol=${sslSocket.session.protocol} cipher=${sslSocket.session.cipherSuite}"
+                "TLS_CONNECTED ${target.host}:${target.port} protocol=${sslSocket.session.protocol} cipher=${sslSocket.session.cipherSuite} cert='$certSummary'"
             )
             sslSocket
         } else {
@@ -360,8 +388,24 @@ class StratumClient(
         target: StratumEndpoint,
         thisSessionEpoch: Long
     ) {
+        val redactions = if (target.password.isNotEmpty() && target.password != "x") {
+            listOf(target.password)
+        } else {
+            emptyList()
+        }
         val currentSubscribeId = if (!subscribed) subscribeId.get() else null
-        val msg = StratumProtocolParser.parseLine(line, currentSubscribeId)
+
+        // Always record the raw (redacted) subscribe response before strict validation so
+        // field-level issues are immediately visible without hiding server output.
+        val peekedId = if (currentSubscribeId != null) StratumProtocolParser.peekRpcId(line) else null
+        if (currentSubscribeId != null && peekedId == currentSubscribeId) {
+            appendLog(
+                "RX",
+                "SUBSCRIBE_RESPONSE_RECEIVED id=$peekedId raw=${StratumProtocolParser.sanitizeForLog(line, sensitiveValues = redactions)}"
+            )
+        }
+
+        val msg = StratumProtocolParser.parseLine(line, currentSubscribeId, redactions)
         when (msg) {
             is StratumProtocolParser.IncomingMessage.SubscribeResponse -> {
                 val rtt = (System.currentTimeMillis() - subscribeSentAtMs.get()).coerceAtLeast(1L)
@@ -372,12 +416,12 @@ class StratumClient(
 
                 appendLog(
                     "RX",
-                    "SUBSCRIBE_SUCCESS id=${msg.id} (${rtt}ms) subs=${msg.subscriptions.joinToString(",").ifEmpty { "none" }} raw=${msg.raw}"
+                    "SUBSCRIBE_SUCCESS id=${msg.id} (${rtt}ms) subs=${msg.subscriptions.joinToString(",").ifEmpty { "none" }}"
                 )
                 val padNote = if (msg.paddedOddLength) " (left-padded odd hex length)" else ""
                 appendLog(
                     "RX",
-                    "EXTRANONCE1_RECEIVED value=${msg.extranonce1} (${msg.extranonce1.length / 2}B)$padNote extranonce2_size=${msg.extranonce2Size}"
+                    "EXTRANONCE_VALIDATED value=${msg.extranonce1} (${msg.extranonce1.length / 2}B)$padNote extranonce2_size=${msg.extranonce2Size}"
                 )
 
                 val aId = sessionRpcId.getAndIncrement()
@@ -393,7 +437,7 @@ class StratumClient(
                     subscribeId.get() -> {
                         val err = msg.errorMessage ?: "Pool rejected mining.subscribe."
                         _lastError.value = "Subscribe failed: $err"
-                        appendLog("ERR", "Subscribe failed (id=${msg.id}): $err raw=${msg.raw}")
+                        appendLog("ERR", "SUBSCRIBE_FAILED id=${msg.id}: $err raw=${msg.raw}")
                         closeSocketQuietly()
                     }
 
@@ -466,6 +510,39 @@ class StratumClient(
                 appendLog("RX", "Pool set difficulty: ${msg.difficulty}")
             }
 
+            is StratumProtocolParser.IncomingMessage.SetExtranonce -> {
+                extranonce1 = msg.extranonce1
+                extranonce2Size = msg.extranonce2Size
+                val padNote = if (msg.paddedOddLength) " (left-padded odd hex length)" else ""
+                appendLog(
+                    "RX",
+                    "EXTRANONCE_VALIDATED (updated) value=${msg.extranonce1} (${msg.extranonce1.length / 2}B)$padNote extranonce2_size=${msg.extranonce2Size}"
+                )
+            }
+
+            is StratumProtocolParser.IncomingMessage.ServerRequest -> {
+                val reply = when (msg.method) {
+                    "mining.ping" -> StratumProtocolParser.buildResultResponse(msg.id, "\"pong\"")
+                    "client.get_version" -> StratumProtocolParser.buildResultResponse(
+                        msg.id,
+                        "\"${StratumProtocolParser.USER_AGENT}\""
+                    )
+                    else -> null
+                }
+                if (reply != null) {
+                    try {
+                        sendLine(reply)
+                        appendLog("TX", "Replied to ${msg.method} (id=${msg.id})")
+                    } catch (e: Exception) {
+                        appendLog("ERR", "Failed replying to ${msg.method}: ${e.message}")
+                    }
+                }
+            }
+
+            is StratumProtocolParser.IncomingMessage.ShowMessage -> {
+                appendLog("RX", "POOL_MESSAGE ${msg.message}")
+            }
+
             is StratumProtocolParser.IncomingMessage.Notify -> {
                 if (!subscribed || !authorized) {
                     // Hold the latest valid notify until handshake finishes; do not mine unauthenticated.
@@ -481,10 +558,20 @@ class StratumClient(
             }
 
             is StratumProtocolParser.IncomingMessage.Invalid -> {
-                appendLog(
-                    "ERR",
-                    "Ignored invalid Stratum message: ${msg.reason}${if (msg.raw.isNotEmpty()) " | raw=${msg.raw}" else ""}"
-                )
+                if (currentSubscribeId != null && msg.matchedId == currentSubscribeId) {
+                    _lastError.value = "Subscribe parse error: ${msg.reason}"
+                    appendLog(
+                        "ERR",
+                        "SUBSCRIBE_PARSE_FAILED id=${msg.matchedId}: ${msg.reason}${if (msg.raw.isNotEmpty()) " | raw=${msg.raw}" else ""}"
+                    )
+                    // Close promptly instead of waiting idle for the pool to drop the socket.
+                    closeSocketQuietly()
+                } else {
+                    appendLog(
+                        "ERR",
+                        "Ignored invalid Stratum message: ${msg.reason}${if (msg.raw.isNotEmpty()) " | raw=${msg.raw}" else ""}"
+                    )
+                }
             }
 
             is StratumProtocolParser.IncomingMessage.Unknown -> {
@@ -579,16 +666,18 @@ class StratumClient(
     }
 
     private fun closeSocketQuietly() {
-        try {
-            writer?.close()
-        } catch (_: Exception) {
-        }
+        val s = socket
+        val w = writer
+        socket = null
         writer = null
         try {
-            socket?.close()
+            s?.close()
         } catch (_: Exception) {
         }
-        socket = null
+        try {
+            w?.close()
+        } catch (_: Exception) {
+        }
     }
 
     fun appendLog(direction: String, message: String) {
@@ -598,8 +687,8 @@ class StratumClient(
             direction = direction,
             message = message
         )
-        val current = _logs.value
-        val updated = if (current.size >= 250) current.drop(current.size - 249) + entry else current + entry
-        _logs.value = updated
+        _logs.update { current ->
+            if (current.size >= 250) current.drop(current.size - 249) + entry else current + entry
+        }
     }
 }
