@@ -13,7 +13,8 @@ import kotlin.math.roundToLong
  */
 class Sha256dMiningEngine(
     private val onShareFound: (FoundShare) -> Unit,
-    private val onEngineError: (String) -> Unit
+    private val onEngineError: (String) -> Unit,
+    private val onHashingStarted: ((MiningJob) -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
@@ -24,6 +25,7 @@ class Sha256dMiningEngine(
     private val windowHashes = AtomicLong(0L)
     private val lastSampleTimeNs = AtomicLong(0L)
     private val startedAtNs = AtomicLong(0L)
+    private val lastAnnouncedJobGen = AtomicLong(-1L)
 
     @Volatile
     private var threadCount: Int = 1
@@ -35,6 +37,7 @@ class Sha256dMiningEngine(
 
     val isRunning: Boolean get() = running.get()
     val isPaused: Boolean get() = paused.get()
+    val hasActiveJob: Boolean get() = currentJob.get() != null
 
     fun configure(threads: Int, cpuPercent: Int) {
         val maxCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -49,10 +52,21 @@ class Sha256dMiningEngine(
     }
 
     fun updateJob(job: MiningJob) {
+        val validationError = BitcoinBlockHeader.validateJob(job)
+        if (validationError != null) {
+            onEngineError("Rejected invalid mining job ${job.jobId}: $validationError")
+            return
+        }
         currentJob.set(job)
         if (job.cleanJobs) {
             extranonce2Counter.set(0L)
         }
+        jobGeneration.incrementAndGet()
+    }
+
+    fun clearJob() {
+        currentJob.set(null)
+        extranonce2Counter.set(0L)
         jobGeneration.incrementAndGet()
     }
 
@@ -158,7 +172,13 @@ class Sha256dMiningEngine(
                 }
 
                 val activeGen = jobGeneration.get()
-                val ex2Size = job.extranonce2Size.coerceIn(1, 8)
+                val validationError = BitcoinBlockHeader.validateJob(job)
+                if (validationError != null) {
+                    onEngineError("Skipped invalid job ${job.jobId}: $validationError")
+                    Thread.sleep(150)
+                    continue
+                }
+                val ex2Size = job.extranonce2Size.coerceIn(1, 16)
                 val extranonce2Val = extranonce2Counter.getAndIncrement()
                 val extranonce2Hex = HexUtils.encodeExtranonce2(extranonce2Val, ex2Size)
 
@@ -181,6 +201,12 @@ class Sha256dMiningEngine(
 
                 val targetBE = DifficultyTarget.difficultyToTargetBytesBE(job.difficulty)
 
+                // Emit HASHING_STARTED once per job generation across all worker threads
+                val prevAnnounced = lastAnnouncedJobGen.get()
+                if (prevAnnounced != activeGen && lastAnnouncedJobGen.compareAndSet(prevAnnounced, activeGen)) {
+                    onHashingStarted?.invoke(job)
+                }
+
                 // Partition the 32-bit nonce space across worker threads to prevent duplicate work.
                 val startNonce = (workerIdx.toLong() * 0x1_0000_0000L / totalWorkers).toInt()
                 var nonce = startNonce
@@ -199,19 +225,23 @@ class Sha256dMiningEngine(
                     while (i < batchSize && !Thread.currentThread().isInterrupted) {
                         hasher.hashWithNonce(nonce, digestLE)
                         if (DifficultyTarget.meetsTargetLE(digestLE, targetBE)) {
-                            val displayHash = HexUtils.bytesToHex(HexUtils.reverseBytes(digestLE))
-                            val actualDiff = DifficultyTarget.hashDifficulty(digestLE)
-                            onShareFound(
-                                FoundShare(
-                                    jobId = job.jobId,
-                                    extranonce2 = extranonce2Hex,
-                                    nTime = job.nTime,
-                                    nonceHex = HexUtils.uint32ToHexBE(nonce),
-                                    displayHashHex = displayHash,
-                                    difficulty = job.difficulty,
-                                    actualShareDiff = actualDiff
+                            // Double-check job was not invalidated mid-batch before submitting
+                            if (jobGeneration.get() == activeGen && currentJob.get()?.sessionEpoch == job.sessionEpoch) {
+                                val displayHash = HexUtils.bytesToHex(HexUtils.reverseBytes(digestLE))
+                                val actualDiff = DifficultyTarget.hashDifficulty(digestLE)
+                                onShareFound(
+                                    FoundShare(
+                                        jobId = job.jobId,
+                                        extranonce2 = extranonce2Hex,
+                                        nTime = job.nTime,
+                                        nonceHex = HexUtils.uint32ToHexBE(nonce),
+                                        displayHashHex = displayHash,
+                                        difficulty = job.difficulty,
+                                        actualShareDiff = actualDiff,
+                                        sessionEpoch = job.sessionEpoch
+                                    )
                                 )
-                            )
+                            }
                         }
                         nonce++
                         i++

@@ -82,4 +82,29 @@ class Sha256dEngineTest {
         )
         assertEquals(80, header.size)
     }
+
+    @Test
+    fun `validateJob rejects corrupted fields and accepts valid Stratum job`() {
+        val valid = com.example.mining.MiningJob(
+            jobId = "bf",
+            prevHash = "aa".repeat(32),
+            coinb1 = "01000000",
+            coinb2 = "ffffffff",
+            merkleBranch = listOf("bb".repeat(32)),
+            version = "20000000",
+            nBits = "1d00ffff",
+            nTime = "65000000",
+            cleanJobs = true,
+            difficulty = 1024.0,
+            extranonce1 = "08000002",
+            extranonce2Size = 4,
+            sessionEpoch = 1L
+        )
+        assertEquals(null, BitcoinBlockHeader.validateJob(valid))
+        assertTrue(BitcoinBlockHeader.validateJob(valid.copy(prevHash = "bad")) != null)
+        assertTrue(BitcoinBlockHeader.validateJob(valid.copy(extranonce1 = "xyz")) != null)
+        assertTrue(BitcoinBlockHeader.validateJob(valid.copy(extranonce2Size = 0)) != null)
+        assertTrue(BitcoinBlockHeader.validateJob(valid.copy(difficulty = 0.0)) != null)
+        assertTrue(BitcoinBlockHeader.validateJob(valid.copy(merkleBranch = listOf("short"))) != null)
+    }
 }

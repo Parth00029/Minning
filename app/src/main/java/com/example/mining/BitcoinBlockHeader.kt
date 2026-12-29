@@ -60,4 +60,27 @@ object BitcoinBlockHeader {
         HexUtils.writeUInt32LE(header, 76, nonce)
         return header
     }
+
+    /**
+     * Validates every field required to construct a valid Bitcoin coinbase transaction, Merkle root,
+     * and 80-byte block header. Returns null if valid, or a descriptive error reason otherwise.
+     */
+    fun validateJob(job: MiningJob): String? {
+        if (job.jobId.isBlank() || job.jobId.length > 128) return "Invalid job_id"
+        if (!HexUtils.isValidHex(job.prevHash, 32)) return "prevhash must be 32-byte hex"
+        if (!HexUtils.isValidHex(job.coinb1)) return "coinb1 must be valid even-length hex"
+        if (!HexUtils.isValidHex(job.coinb2)) return "coinb2 must be valid even-length hex"
+        if (job.merkleBranch.any { !HexUtils.isValidHex(it, 32) }) {
+            return "All merkle_branch elements must be 32-byte hex"
+        }
+        if (!HexUtils.isValidHex(job.version, 4)) return "version must be 4-byte hex"
+        if (!HexUtils.isValidHex(job.nBits, 4)) return "nbits must be 4-byte hex"
+        if (!HexUtils.isValidHex(job.nTime, 4)) return "ntime must be 4-byte hex"
+        if (!HexUtils.isValidHex(job.extranonce1)) return "extranonce1 must be valid even-length hex"
+        if (job.extranonce2Size !in 1..16) return "extranonce2_size must be between 1 and 16"
+        if (!job.difficulty.isFinite() || job.difficulty <= 0.0) {
+            return "difficulty must be positive and finite"
+        }
+        return null
+    }
 }

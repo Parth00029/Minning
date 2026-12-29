@@ -128,6 +128,12 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
         onEngineError = { message ->
             stratumClient.appendLog("ERR", message)
             _liveState.update { it.copy(lastError = message) }
+        },
+        onHashingStarted = { job ->
+            stratumClient.appendLog(
+                "SYS",
+                "HASHING_STARTED job=${job.jobId} diff=${job.difficulty} threads=${_liveState.value.settings.threadCount} cpu=${_liveState.value.settings.cpuLimitPercent}%"
+            )
         }
     )
 
@@ -229,10 +235,12 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
                         repository.markPoolConnected(activePool.id)
                     }
                     if (_liveState.value.isMiningRequested && _liveState.value.settings.autoResumeOnReconnect) {
-                        if (!miningEngine.isRunning) {
+                        if (!miningEngine.isRunning && miningEngine.hasActiveJob) {
                             miningEngine.start()
                         }
                     }
+                } else {
+                    miningEngine.clearJob()
                 }
             }
         }
@@ -240,6 +248,14 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
             stratumClient.currentJob.collect { job ->
                 if (job != null) {
                     miningEngine.updateJob(job)
+                    if (_liveState.value.isMiningRequested &&
+                        stratumClient.status.value == MiningStatus.CONNECTED &&
+                        !miningEngine.isRunning
+                    ) {
+                        miningEngine.start()
+                    }
+                } else {
+                    miningEngine.clearJob()
                 }
                 _liveState.update {
                     it.copy(
@@ -340,7 +356,10 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
                     shouldPauseThermal -> MiningStatus.PAUSED_THERMAL
                     shouldPauseIdle -> MiningStatus.PAUSED_IDLE
                     shouldPauseCharging -> MiningStatus.PAUSED_IDLE
-                    currentState.isMiningRequested && poolStatus == MiningStatus.CONNECTED && miningEngine.isRunning ->
+                    currentState.isMiningRequested &&
+                        poolStatus == MiningStatus.CONNECTED &&
+                        miningEngine.isRunning &&
+                        miningEngine.hasActiveJob ->
                         MiningStatus.MINING_ACTIVE
                     else -> poolStatus
                 }
@@ -381,7 +400,12 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun resolveEffectiveStatus(poolStatus: MiningStatus, state: SatoshiMinerUiState): MiningStatus {
-        return if (state.isMiningRequested && poolStatus == MiningStatus.CONNECTED && miningEngine.isRunning && !miningEngine.isPaused) {
+        return if (state.isMiningRequested &&
+            poolStatus == MiningStatus.CONNECTED &&
+            miningEngine.isRunning &&
+            !miningEngine.isPaused &&
+            miningEngine.hasActiveJob
+        ) {
             MiningStatus.MINING_ACTIVE
         } else {
             poolStatus
@@ -418,7 +442,7 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
             currentSessionId = sessionId
 
             miningEngine.configure(state.settings.threadCount, state.settings.cpuLimitPercent)
-            miningEngine.start()
+            miningEngine.clearJob()
 
             _liveState.update {
                 it.copy(

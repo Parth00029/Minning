@@ -1,13 +1,13 @@
 package com.example.stratum
 
+import com.example.mining.BitcoinBlockHeader
 import com.example.mining.FoundShare
 import com.example.mining.MiningJob
 import com.example.mining.MiningStatus
 import com.example.mining.ProtocolLogEntry
 import com.example.mining.ShareSubmitResult
-import java.io.BufferedReader
 import java.io.BufferedWriter
-import java.io.InputStreamReader
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlinx.coroutines.CoroutineScope
@@ -43,8 +44,9 @@ data class StratumEndpoint(
 )
 
 /**
- * Modular Stratum V1 network client supporting TCP and verified TLS sockets, DNS resolution,
- * automatic exponential-backoff reconnection, RTT latency tracking, and share submission.
+ * Modular Stratum V1 network client supporting TCP and verified TLS (with SNI + hostname check),
+ * reliable newline-delimited JSON-RPC framing, per-session extranonce isolation, automatic
+ * exponential-backoff reconnection, RTT latency tracking, and real share submission.
  */
 class StratumClient(
     private val scope: CoroutineScope,
@@ -76,7 +78,9 @@ class StratumClient(
     val logs: StateFlow<List<ProtocolLogEntry>> = _logs.asStateFlow()
 
     private val logSeq = AtomicLong(1L)
-    private val rpcId = AtomicLong(1L)
+    private val sessionRpcId = AtomicLong(1L)
+    private val connectionEpoch = AtomicLong(0L)
+    private val sessionEpoch = AtomicLong(0L)
     private val userWantsConnection = AtomicBoolean(false)
     private val writeMutex = Mutex()
     private val activeJobIds = ConcurrentHashMap.newKeySet<String>()
@@ -84,7 +88,8 @@ class StratumClient(
     private val authId = AtomicLong(-1L)
     private val subscribeId = AtomicLong(-1L)
     private val subscribeSentAtMs = AtomicLong(0L)
-    private val workerRef = AtomicInteger(0)
+    private val authSentAtMs = AtomicLong(0L)
+    private val connectGuard = AtomicInteger(0)
 
     @Volatile
     private var endpoint: StratumEndpoint? = null
@@ -96,13 +101,19 @@ class StratumClient(
     private var writer: BufferedWriter? = null
 
     @Volatile
+    private var subscribed: Boolean = false
+
+    @Volatile
+    private var authorized: Boolean = false
+
+    @Volatile
     private var extranonce1: String? = null
 
     @Volatile
     private var extranonce2Size: Int = 4
 
     @Volatile
-    private var authorized: Boolean = false
+    private var pendingNotifyBeforeAuth: StratumProtocolParser.IncomingMessage.Notify? = null
 
     private var connectionLoopJob: Job? = null
 
@@ -122,59 +133,104 @@ class StratumClient(
             return
         }
 
+        // Prevent duplicate uncontrolled connection loops
         disconnectInternal(resetReconnectCount = true)
+        val connEpoch = connectionEpoch.incrementAndGet()
+        val guardToken = connectGuard.incrementAndGet()
         endpoint = config.copy(host = cleanHost)
         userWantsConnection.set(true)
         _lastError.value = null
-        val epoch = workerRef.incrementAndGet()
 
         connectionLoopJob = scope.launch(Dispatchers.IO) {
             var backoffMs = 2_000L
-            while (isActive && userWantsConnection.get() && workerRef.get() == epoch) {
+            while (
+                isActive &&
+                userWantsConnection.get() &&
+                connectionEpoch.get() == connEpoch &&
+                connectGuard.get() == guardToken
+            ) {
                 val target = endpoint ?: break
+                val thisSessionEpoch = sessionEpoch.incrementAndGet()
+                var sessionEstablishedCleanly = false
                 try {
                     _status.value = if (_reconnectCount.value > 0) {
                         MiningStatus.RECONNECTING
                     } else {
                         MiningStatus.AUTHENTICATING
                     }
-                    appendLog("SYS", "Connecting to ${target.host}:${target.port} (TLS=${target.useTls})...")
-                    openAndRunSession(target, epoch)
-                    if (userWantsConnection.get() && workerRef.get() == epoch) {
-                        _reconnectCount.value += 1
-                        _status.value = MiningStatus.RECONNECTING
-                        appendLog("SYS", "Connection closed. Reconnecting in ${backoffMs / 1000}s...")
-                        delay(backoffMs)
-                        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                    if (_reconnectCount.value > 0) {
+                        appendLog("SYS", "RECONNECTING to ${target.host}:${target.port} (TLS=${target.useTls}, attempt=${_reconnectCount.value})")
+                    } else {
+                        appendLog("SYS", "Connecting to ${target.host}:${target.port} (TLS=${target.useTls})...")
+                    }
+
+                    sessionEstablishedCleanly = openAndRunSession(target, connEpoch, thisSessionEpoch)
+                    if (sessionEstablishedCleanly) {
+                        backoffMs = 2_000L
                     }
                 } catch (e: Exception) {
-                    val msg = e.message ?: e.javaClass.simpleName
-                    _lastError.value = "Pool connection error: $msg"
-                    appendLog("ERR", "Connection error: $msg")
-                    closeSocketQuietly()
-                    if (userWantsConnection.get() && workerRef.get() == epoch) {
-                        _reconnectCount.value += 1
-                        _status.value = MiningStatus.RECONNECTING
-                        appendLog("SYS", "Retrying in ${backoffMs / 1000}s...")
-                        delay(backoffMs)
-                        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                    val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
+                    if (!activeDisconnect) {
+                        val msg = e.message ?: e.javaClass.simpleName
+                        _lastError.value = "Pool connection error: $msg"
+                        appendLog("ERR", "CONNECTION_CLOSED error: $msg")
                     }
+                } finally {
+                    val wasAuthorized = authorized
+                    resetSessionState(clearJob = true)
+                    closeSocketQuietly()
+                    if (wasAuthorized && userWantsConnection.get() && connectionEpoch.get() == connEpoch) {
+                        appendLog("SYS", "CONNECTION_CLOSED session=$thisSessionEpoch ended; stale jobs cleared.")
+                    }
+                }
+
+                if (userWantsConnection.get() && connectionEpoch.get() == connEpoch && isActive) {
+                    _reconnectCount.value += 1
+                    _status.value = MiningStatus.RECONNECTING
+                    appendLog("SYS", "RECONNECTING in ${backoffMs / 1000}s (backoff)...")
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                 }
             }
         }
     }
 
     fun disconnect() {
+        val hadActive = userWantsConnection.get() || isSocketWritable()
         disconnectInternal(resetReconnectCount = false)
-        appendLog("SYS", "Disconnected by user.")
+        if (hadActive) {
+            appendLog("SYS", "CONNECTION_CLOSED Disconnected by user.")
+        }
     }
 
     fun submitShare(share: FoundShare) {
         val target = endpoint ?: return
-        if (!authorized || socket?.isConnected != true) {
-            appendLog("ERR", "Cannot submit share ${share.nonceHex}: pool not authorized.")
+        val currentEpoch = sessionEpoch.get()
+
+        if (share.sessionEpoch != currentEpoch) {
+            _shareResults.tryEmit(
+                ShareSubmitResult(
+                    share = share,
+                    status = "STALE",
+                    reason = "Share belonged to previous session ${share.sessionEpoch} (active=$currentEpoch)."
+                )
+            )
+            appendLog("SYS", "Dropped stale share from previous session (job=${share.jobId}).")
             return
         }
+
+        if (!authorized || !isSocketWritable()) {
+            _shareResults.tryEmit(
+                ShareSubmitResult(
+                    share = share,
+                    status = "STALE",
+                    reason = "Socket closed or pool not authorized."
+                )
+            )
+            appendLog("ERR", "Cannot submit share nonce=${share.nonceHex}: socket closed or not authorized.")
+            return
+        }
+
         if (!activeJobIds.contains(share.jobId)) {
             _shareResults.tryEmit(
                 ShareSubmitResult(
@@ -183,11 +239,16 @@ class StratumClient(
                     reason = "Job ${share.jobId} was already invalidated by pool."
                 )
             )
-            appendLog("SYS", "Skipped stale share for job ${share.jobId}.")
+            appendLog("SYS", "Skipped stale share for invalidated job ${share.jobId}.")
             return
         }
+
         scope.launch(Dispatchers.IO) {
-            val id = rpcId.getAndIncrement()
+            if (!authorized || !isSocketWritable() || share.sessionEpoch != sessionEpoch.get()) {
+                appendLog("SYS", "Aborted share send for job=${share.jobId}: connection state changed.")
+                return@launch
+            }
+            val id = sessionRpcId.getAndIncrement()
             val payload = StratumProtocolParser.buildSubmit(
                 id = id,
                 worker = target.worker,
@@ -197,8 +258,19 @@ class StratumClient(
                 nonceHex = share.nonceHex
             )
             pendingSubmits[id] = share to System.currentTimeMillis()
-            sendLine(payload)
-            appendLog("TX", "mining.submit job=${share.jobId} nonce=${share.nonceHex}")
+            try {
+                sendLine(payload)
+                appendLog(
+                    "TX",
+                    "SHARE_SUBMITTED id=$id job=${share.jobId} ex2=${share.extranonce2} nonce=${share.nonceHex} diff=${share.difficulty} actualDiff=${String.format("%.4f", share.actualShareDiff)}"
+                )
+            } catch (e: IOException) {
+                pendingSubmits.remove(id)
+                appendLog("ERR", "SHARE_SUBMITTED failed (socket closed): ${e.message ?: e.javaClass.simpleName}")
+            } catch (e: IllegalStateException) {
+                pendingSubmits.remove(id)
+                appendLog("ERR", "SHARE_SUBMITTED aborted: ${e.message ?: e.javaClass.simpleName}")
+            }
         }
     }
 
@@ -206,109 +278,148 @@ class StratumClient(
         _logs.value = emptyList()
     }
 
-    private suspend fun openAndRunSession(target: StratumEndpoint, epoch: Int) {
-        authorized = false
-        extranonce1 = null
-        activeJobIds.clear()
-        pendingSubmits.clear()
+    private suspend fun openAndRunSession(
+        target: StratumEndpoint,
+        connEpoch: Long,
+        thisSessionEpoch: Long
+    ): Boolean {
+        resetSessionState(clearJob = true)
+        sessionRpcId.set(1L)
 
-        val rawSocket = Socket()
+        val rawSocket = Socket().apply {
+            tcpNoDelay = true
+            keepAlive = true
+        }
         rawSocket.connect(InetSocketAddress(target.host, target.port), connectTimeoutMs)
         rawSocket.soTimeout = readTimeoutMs
 
         val finalSocket: Socket = if (target.useTls) {
             val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
             val sslSocket = sslFactory.createSocket(rawSocket, target.host, target.port, true) as SSLSocket
+            // Configure explicit SNI and HTTPS hostname verification for Stratum TLS endpoints (e.g. Braiins Pool)
+            val sslParams = sslSocket.sslParameters
+            sslParams.endpointIdentificationAlgorithm = "HTTPS"
+            if (!isIpLiteral(target.host)) {
+                sslParams.serverNames = listOf(SNIHostName(target.host))
+            }
+            sslSocket.sslParameters = sslParams
             sslSocket.startHandshake()
-            // Strict hostname verification prevents MITM attacks on Stratum TLS endpoints.
+
             val hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
             if (!hostnameVerifier.verify(target.host, sslSocket.session)) {
                 sslSocket.close()
                 throw SecurityException("TLS hostname verification failed for ${target.host}")
             }
+            appendLog(
+                "SYS",
+                "TLS_CONNECTED ${target.host}:${target.port} protocol=${sslSocket.session.protocol} cipher=${sslSocket.session.cipherSuite}"
+            )
             sslSocket
         } else {
+            appendLog("SYS", "TCP_CONNECTED ${target.host}:${target.port}")
             rawSocket
         }
 
         socket = finalSocket
         val outWriter = BufferedWriter(OutputStreamWriter(finalSocket.getOutputStream(), StandardCharsets.UTF_8))
         writer = outWriter
-        val reader = BufferedReader(InputStreamReader(finalSocket.getInputStream(), StandardCharsets.UTF_8))
+        val framer = StratumLineFramer(finalSocket.getInputStream())
 
         _status.value = MiningStatus.AUTHENTICATING
-        val subId = rpcId.getAndIncrement()
+        val subId = sessionRpcId.getAndIncrement()
         subscribeId.set(subId)
         subscribeSentAtMs.set(System.currentTimeMillis())
         sendLine(StratumProtocolParser.buildSubscribe(subId))
-        appendLog("TX", "mining.subscribe (id=$subId)")
+        appendLog("TX", "SUBSCRIBE_SENT id=$subId method=mining.subscribe")
 
-        while (userWantsConnection.get() && workerRef.get() == epoch && !finalSocket.isClosed) {
-            val line = readBoundedLine(reader) ?: break
-            handleIncomingLine(line, target)
-        }
-
-        closeSocketQuietly()
-    }
-
-    private fun readBoundedLine(reader: BufferedReader): String? {
-        val sb = StringBuilder()
-        var total = 0
-        while (true) {
-            val ch = reader.read()
-            if (ch == -1) {
-                return if (sb.isEmpty()) null else sb.toString()
-            }
-            if (ch == '\n'.code) {
-                return sb.toString()
-            }
-            if (ch != '\r'.code) {
-                total++
-                if (total > StratumProtocolParser.MAX_LINE_LENGTH_BYTES) {
-                    throw IllegalStateException("Pool sent oversized message (>64 KB); closing socket.")
+        var wasHealthy = false
+        while (
+            userWantsConnection.get() &&
+            connectionEpoch.get() == connEpoch &&
+            !finalSocket.isClosed
+        ) {
+            val line = framer.readLine() ?: run {
+                if (userWantsConnection.get() && connectionEpoch.get() == connEpoch) {
+                    appendLog("SYS", "CONNECTION_CLOSED Remote pool closed the connection (EOF).")
                 }
-                sb.append(ch.toChar())
+                break
+            }
+            if (line.isNotBlank()) {
+                handleIncomingLine(line, target, thisSessionEpoch)
+                if (authorized) {
+                    wasHealthy = true
+                }
             }
         }
+
+        return wasHealthy
     }
 
-    private suspend fun handleIncomingLine(line: String, target: StratumEndpoint) {
-        val msg = StratumProtocolParser.parseLine(line, subscribeId.get())
+    private suspend fun handleIncomingLine(
+        line: String,
+        target: StratumEndpoint,
+        thisSessionEpoch: Long
+    ) {
+        val currentSubscribeId = if (!subscribed) subscribeId.get() else null
+        val msg = StratumProtocolParser.parseLine(line, currentSubscribeId)
         when (msg) {
             is StratumProtocolParser.IncomingMessage.SubscribeResponse -> {
                 val rtt = (System.currentTimeMillis() - subscribeSentAtMs.get()).coerceAtLeast(1L)
                 _latencyMs.value = rtt
+                subscribed = true
                 extranonce1 = msg.extranonce1
                 extranonce2Size = msg.extranonce2Size
-                appendLog("RX", "Subscribed: ex1=${msg.extranonce1} ex2Size=${msg.extranonce2Size} (${rtt}ms)")
-                val aId = rpcId.getAndIncrement()
+
+                appendLog(
+                    "RX",
+                    "SUBSCRIBE_SUCCESS id=${msg.id} (${rtt}ms) subs=${msg.subscriptions.joinToString(",").ifEmpty { "none" }} raw=${msg.raw}"
+                )
+                val padNote = if (msg.paddedOddLength) " (left-padded odd hex length)" else ""
+                appendLog(
+                    "RX",
+                    "EXTRANONCE1_RECEIVED value=${msg.extranonce1} (${msg.extranonce1.length / 2}B)$padNote extranonce2_size=${msg.extranonce2Size}"
+                )
+
+                val aId = sessionRpcId.getAndIncrement()
                 authId.set(aId)
+                authSentAtMs.set(System.currentTimeMillis())
                 sendLine(StratumProtocolParser.buildAuthorize(aId, target.worker, target.password))
-                appendLog("TX", "mining.authorize worker=${target.worker} (id=$aId)")
+                // Never log passwords or raw authorize payloads.
+                appendLog("TX", "AUTHORIZE_SENT id=$aId worker=${target.worker}")
             }
 
             is StratumProtocolParser.IncomingMessage.BooleanResponse -> {
                 when (msg.id) {
+                    subscribeId.get() -> {
+                        val err = msg.errorMessage ?: "Pool rejected mining.subscribe."
+                        _lastError.value = "Subscribe failed: $err"
+                        appendLog("ERR", "Subscribe failed (id=${msg.id}): $err raw=${msg.raw}")
+                        closeSocketQuietly()
+                    }
+
                     authId.get() -> {
+                        val rtt = (System.currentTimeMillis() - authSentAtMs.get()).coerceAtLeast(1L)
+                        _latencyMs.value = rtt
                         if (msg.result) {
                             authorized = true
                             _status.value = MiningStatus.CONNECTED
                             _lastError.value = null
-                            appendLog("RX", "Authorized successfully by pool.")
+                            appendLog("RX", "AUTHORIZE_SUCCESS id=${msg.id} (${rtt}ms) worker=${target.worker} raw=${msg.raw}")
+
+                            // Process any mining.notify received right after subscribe before authorize returned.
+                            val queuedNotify = pendingNotifyBeforeAuth
+                            pendingNotifyBeforeAuth = null
+                            if (queuedNotify != null) {
+                                publishJob(queuedNotify, thisSessionEpoch)
+                            }
                         } else {
                             val err = msg.errorMessage ?: "Pool rejected worker credentials."
                             _lastError.value = "Auth failed: $err"
-                            appendLog("ERR", "Authorization failed: $err")
+                            appendLog("ERR", "AUTHORIZE_FAILED id=${msg.id}: $err raw=${msg.raw}")
                             userWantsConnection.set(false)
                             _status.value = MiningStatus.DISCONNECTED
                             closeSocketQuietly()
                         }
-                    }
-
-                    subscribeId.get() -> {
-                        val err = msg.errorMessage ?: "Subscribe failed."
-                        _lastError.value = "Subscribe failed: $err"
-                        appendLog("ERR", "Subscribe failed: $err")
                     }
 
                     else -> {
@@ -321,11 +432,15 @@ class StratumClient(
                                 _shareResults.tryEmit(
                                     ShareSubmitResult(share = share, status = "ACCEPTED", latencyMs = rtt)
                                 )
-                                appendLog("RX", "SHARE ACCEPTED job=${share.jobId} nonce=${share.nonceHex} (${rtt}ms)")
+                                appendLog(
+                                    "RX",
+                                    "SHARE_ACCEPTED id=${msg.id} job=${share.jobId} nonce=${share.nonceHex} (${rtt}ms) raw=${msg.raw}"
+                                )
                             } else {
                                 val reason = msg.errorMessage ?: "Rejected by pool"
                                 val isStale = reason.contains("stale", ignoreCase = true) ||
-                                    reason.contains("job not found", ignoreCase = true)
+                                    reason.contains("job not found", ignoreCase = true) ||
+                                    reason.contains("unknown job", ignoreCase = true)
                                 _shareResults.tryEmit(
                                     ShareSubmitResult(
                                         share = share,
@@ -334,10 +449,13 @@ class StratumClient(
                                         latencyMs = rtt
                                     )
                                 )
-                                appendLog("ERR", "SHARE ${if (isStale) "STALE" else "REJECTED"}: $reason")
+                                appendLog(
+                                    "ERR",
+                                    "${if (isStale) "SHARE_STALE" else "SHARE_REJECTED"} id=${msg.id} job=${share.jobId}: $reason raw=${msg.raw}"
+                                )
                             }
                         } else {
-                            appendLog("RX", "Response id=${msg.id} result=${msg.result}")
+                            appendLog("RX", "Response id=${msg.id} result=${msg.result} raw=${msg.raw}")
                         }
                     }
                 }
@@ -349,56 +467,111 @@ class StratumClient(
             }
 
             is StratumProtocolParser.IncomingMessage.Notify -> {
-                if (msg.cleanJobs) {
-                    activeJobIds.clear()
-                }
-                activeJobIds.add(msg.jobId)
-                val ex1 = extranonce1
-                if (ex1 != null) {
-                    val job = StratumProtocolParser.toMiningJob(
-                        notify = msg,
-                        difficulty = _currentDifficulty.value,
-                        extranonce1 = ex1,
-                        extranonce2Size = extranonce2Size
-                    )
-                    _currentJob.value = job
-                    appendLog(
-                        "RX",
-                        "New job ${msg.jobId} diff=${job.difficulty} clean=${msg.cleanJobs} nBits=${msg.nBits}"
-                    )
+                if (!subscribed || !authorized) {
+                    // Hold the latest valid notify until handshake finishes; do not mine unauthenticated.
+                    if (msg.cleanJobs) {
+                        activeJobIds.clear()
+                    }
+                    activeJobIds.add(msg.jobId)
+                    pendingNotifyBeforeAuth = msg
+                    appendLog("RX", "MINING_JOB_RECEIVED (queued awaiting auth) job=${msg.jobId} clean=${msg.cleanJobs}")
+                } else {
+                    publishJob(msg, thisSessionEpoch)
                 }
             }
 
             is StratumProtocolParser.IncomingMessage.Invalid -> {
-                appendLog("ERR", "Ignored invalid Stratum message: ${msg.reason}")
+                appendLog(
+                    "ERR",
+                    "Ignored invalid Stratum message: ${msg.reason}${if (msg.raw.isNotEmpty()) " | raw=${msg.raw}" else ""}"
+                )
             }
 
             is StratumProtocolParser.IncomingMessage.Unknown -> {
-                appendLog("RX", "Notice: ${msg.method ?: "rpc#${msg.id}"}")
+                appendLog("RX", "Notice: ${msg.method ?: "rpc#${msg.id}"} raw=${msg.raw}")
             }
         }
     }
 
+    private fun publishJob(notify: StratumProtocolParser.IncomingMessage.Notify, thisSessionEpoch: Long) {
+        val ex1 = extranonce1 ?: run {
+            appendLog("ERR", "Cannot activate job ${notify.jobId}: extranonce1 not yet assigned.")
+            return
+        }
+        if (notify.cleanJobs) {
+            activeJobIds.clear()
+        }
+        val job = StratumProtocolParser.toMiningJob(
+            notify = notify,
+            difficulty = _currentDifficulty.value,
+            extranonce1 = ex1,
+            extranonce2Size = extranonce2Size,
+            sessionEpoch = thisSessionEpoch
+        )
+        val validationError = BitcoinBlockHeader.validateJob(job)
+        if (validationError != null) {
+            appendLog("ERR", "Rejected invalid mining job ${notify.jobId}: $validationError")
+            return
+        }
+        activeJobIds.add(job.jobId)
+        _currentJob.value = job
+        appendLog(
+            "RX",
+            "MINING_JOB_RECEIVED job=${job.jobId} diff=${job.difficulty} clean=${job.cleanJobs} nBits=${job.nBits} branches=${job.merkleBranch.size} ex1=${job.extranonce1}"
+        )
+    }
+
     private suspend fun sendLine(line: String) {
         writeMutex.withLock {
-            val w = writer ?: throw IllegalStateException("Stratum socket not ready")
+            val s = socket
+            val w = writer
+            if (s == null || w == null || s.isClosed || s.isOutputShutdown) {
+                throw IllegalStateException("Stratum socket not ready")
+            }
             w.write(line)
             w.write("\n")
             w.flush()
         }
     }
 
-    private fun disconnectInternal(resetReconnectCount: Boolean) {
-        userWantsConnection.set(false)
-        workerRef.incrementAndGet()
-        connectionLoopJob?.cancel()
-        connectionLoopJob = null
-        closeSocketQuietly()
+    private fun isSocketWritable(): Boolean {
+        val s = socket ?: return false
+        return s.isConnected && !s.isClosed && !s.isOutputShutdown
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        val h = host.trim()
+        if (h.contains(":")) return true // IPv6 literal
+        val parts = h.split(".")
+        return parts.size == 4 && parts.all { part ->
+            val n = part.toIntOrNull()
+            n != null && n in 0..255
+        }
+    }
+
+    private fun resetSessionState(clearJob: Boolean) {
+        subscribed = false
         authorized = false
         extranonce1 = null
+        extranonce2Size = 4
+        pendingNotifyBeforeAuth = null
+        subscribeId.set(-1L)
+        authId.set(-1L)
         activeJobIds.clear()
         pendingSubmits.clear()
-        _currentJob.value = null
+        if (clearJob) {
+            _currentJob.value = null
+        }
+    }
+
+    private fun disconnectInternal(resetReconnectCount: Boolean) {
+        userWantsConnection.set(false)
+        connectionEpoch.incrementAndGet()
+        sessionEpoch.incrementAndGet()
+        connectionLoopJob?.cancel()
+        connectionLoopJob = null
+        resetSessionState(clearJob = true)
+        closeSocketQuietly()
         _status.value = MiningStatus.DISCONNECTED
         if (resetReconnectCount) {
             _reconnectCount.value = 0
@@ -426,7 +599,7 @@ class StratumClient(
             message = message
         )
         val current = _logs.value
-        val updated = if (current.size >= 200) current.drop(current.size - 199) + entry else current + entry
+        val updated = if (current.size >= 250) current.drop(current.size - 249) + entry else current + entry
         _logs.value = updated
     }
 }

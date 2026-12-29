@@ -4,6 +4,7 @@ import com.example.mining.HexUtils
 import com.example.mining.MiningJob
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
+import kotlin.math.floor
 
 /**
  * Pure-Kotlin Stratum V1 JSON-RPC message builder and strict validator/parser.
@@ -20,17 +21,24 @@ object StratumProtocolParser {
     sealed class IncomingMessage {
         data class SubscribeResponse(
             val id: Long,
+            val subscriptions: List<String>,
             val extranonce1: String,
-            val extranonce2Size: Int
+            val extranonce2Size: Int,
+            val paddedOddLength: Boolean,
+            val raw: String
         ) : IncomingMessage()
 
         data class BooleanResponse(
             val id: Long,
             val result: Boolean,
-            val errorMessage: String?
+            val errorMessage: String?,
+            val raw: String
         ) : IncomingMessage()
 
-        data class SetDifficulty(val difficulty: Double) : IncomingMessage()
+        data class SetDifficulty(
+            val difficulty: Double,
+            val raw: String
+        ) : IncomingMessage()
 
         data class Notify(
             val jobId: String,
@@ -41,11 +49,12 @@ object StratumProtocolParser {
             val version: String,
             val nBits: String,
             val nTime: String,
-            val cleanJobs: Boolean
+            val cleanJobs: Boolean,
+            val raw: String
         ) : IncomingMessage()
 
         data class Unknown(val method: String?, val id: Long?, val raw: String) : IncomingMessage()
-        data class Invalid(val reason: String) : IncomingMessage()
+        data class Invalid(val reason: String, val raw: String = "") : IncomingMessage()
     }
 
     fun buildSubscribe(id: Long, userAgent: String = "SatoshiMiner-Android/1.0"): String {
@@ -69,112 +78,220 @@ object StratumProtocolParser {
 
     fun parseLine(rawLine: String, subscribeId: Long? = null): IncomingMessage {
         if (rawLine.length > MAX_LINE_LENGTH_BYTES) {
-            return IncomingMessage.Invalid("Stratum message exceeded 64 KB safety limit")
+            return IncomingMessage.Invalid(
+                reason = "Stratum message exceeded 64 KB safety limit",
+                raw = sanitizeForLog(rawLine, 120)
+            )
         }
-        val trimmed = rawLine.trim()
-        if (trimmed.isEmpty()) return IncomingMessage.Invalid("Empty message")
+        val trimmed = rawLine.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) {
+            return IncomingMessage.Invalid("Empty message", "")
+        }
 
         val json = try {
             mapAdapter.fromJson(trimmed)
         } catch (e: Exception) {
-            return IncomingMessage.Invalid("Malformed JSON: ${e.message}")
-        } ?: return IncomingMessage.Invalid("JSON decoded to null")
+            return IncomingMessage.Invalid(
+                reason = "Malformed JSON: ${e.message}",
+                raw = sanitizeForLog(trimmed)
+            )
+        } ?: return IncomingMessage.Invalid(
+            reason = "JSON decoded to null",
+            raw = sanitizeForLog(trimmed)
+        )
 
-        val method = json["method"] as? String
-        val id = (json["id"] as? Number)?.toLong()
+        val method = (json["method"] as? String)?.takeIf { it.isNotBlank() }
+        val id = parseRpcId(json["id"])
         val params = json["params"] as? List<*>
+        val safeRaw = sanitizeForLog(trimmed)
 
+        // Distinguish server notifications (method present) from RPC responses (id present, no method).
         if (method != null) {
             return when (method) {
-                "mining.set_difficulty" -> parseSetDifficulty(params)
-                "mining.notify" -> parseNotify(params)
-                else -> IncomingMessage.Unknown(method, id, trimmed)
+                "mining.set_difficulty" -> parseSetDifficulty(params, safeRaw)
+                "mining.notify" -> parseNotify(params, safeRaw)
+                else -> IncomingMessage.Unknown(method, id, safeRaw)
             }
         }
 
         if (id != null) {
+            val hasErrorKey = json.containsKey("error")
+            val hasResultKey = json.containsKey("result")
+            if (!hasErrorKey && !hasResultKey) {
+                return IncomingMessage.Unknown(null, id, safeRaw)
+            }
+
             val error = parseError(json["error"])
             val result = json["result"]
 
             if (subscribeId != null && id == subscribeId) {
                 if (error != null) {
-                    return IncomingMessage.BooleanResponse(id, false, error)
+                    return IncomingMessage.BooleanResponse(id, false, error, safeRaw)
                 }
-                return parseSubscribeResult(id, result)
+                return parseSubscribeResult(id, result, safeRaw)
             }
 
             return when (result) {
-                is Boolean -> IncomingMessage.BooleanResponse(id, result, error)
-                null -> IncomingMessage.BooleanResponse(id, false, error ?: "Null pool response")
-                else -> IncomingMessage.Unknown(null, id, trimmed)
+                is Boolean -> IncomingMessage.BooleanResponse(id, result, error, safeRaw)
+                null -> IncomingMessage.BooleanResponse(id, false, error ?: "Null pool response", safeRaw)
+                else -> IncomingMessage.Unknown(null, id, safeRaw)
             }
         }
 
-        return IncomingMessage.Unknown(null, null, trimmed)
+        return IncomingMessage.Unknown(null, null, safeRaw)
     }
 
-    private fun parseSubscribeResult(id: Long, result: Any?): IncomingMessage {
+    /**
+     * Strictly parses a Stratum V1 `mining.subscribe` result array:
+     *   result[0] = subscription info array (or null) — never treated as extranonce1
+     *   result[1] = extranonce1 hex string
+     *   result[2] = extranonce2_size integer (1..16 bytes)
+     */
+    private fun parseSubscribeResult(id: Long, result: Any?, safeRaw: String): IncomingMessage {
         val list = result as? List<*>
-            ?: return IncomingMessage.Invalid("Invalid mining.subscribe result format")
+            ?: return IncomingMessage.Invalid(
+                reason = "Invalid mining.subscribe result format (expected array, got ${result?.javaClass?.simpleName ?: "null"})",
+                raw = safeRaw
+            )
         if (list.size < 3) {
-            return IncomingMessage.Invalid("mining.subscribe missing extranonce fields")
+            return IncomingMessage.Invalid(
+                reason = "mining.subscribe result requires 3 items [subscriptions, extranonce1, extranonce2_size] (got ${list.size})",
+                raw = safeRaw
+            )
         }
-        val extranonce1 = (list[1] as? String)?.trim()
-            ?: return IncomingMessage.Invalid("Invalid extranonce1 value")
-        if (!HexUtils.isValidHex(extranonce1)) {
-            return IncomingMessage.Invalid("extranonce1 is not valid hex")
+
+        val subscriptionsRaw = list[0]
+        if (subscriptionsRaw != null && subscriptionsRaw !is List<*>) {
+            return IncomingMessage.Invalid(
+                reason = "Invalid result[0] subscriptions field (expected array or null, got ${subscriptionsRaw.javaClass.simpleName})",
+                raw = safeRaw
+            )
         }
-        val extranonce2Size = (list[2] as? Number)?.toInt()
-            ?: return IncomingMessage.Invalid("Invalid extranonce2_size value")
-        if (extranonce2Size !in 1..8) {
-            return IncomingMessage.Invalid("Unsupported extranonce2_size: $extranonce2Size")
+        val subscriptions = extractSubscriptionLabels(subscriptionsRaw as? List<*>)
+
+        val rawEx1Value = list[1]
+        if (rawEx1Value !is String) {
+            return IncomingMessage.Invalid(
+                reason = "Invalid extranonce1 at result[1] (expected hex string, got ${rawEx1Value?.javaClass?.simpleName ?: "null"})",
+                raw = safeRaw
+            )
         }
-        return IncomingMessage.SubscribeResponse(id, extranonce1.lowercase(), extranonce2Size)
+        val trimmedEx1 = rawEx1Value.trim()
+        val unprefixedEx1 = if (trimmedEx1.startsWith("0x", ignoreCase = true)) {
+            trimmedEx1.substring(2)
+        } else {
+            trimmedEx1
+        }
+        val normalizedEx1 = HexUtils.normalizeHexString(trimmedEx1, padOddLength = true)
+            ?: return IncomingMessage.Invalid(
+                reason = "extranonce1 is not valid hex (result[1]='${sanitizeForLog(trimmedEx1, 64)}')",
+                raw = safeRaw
+            )
+        val paddedOdd = unprefixedEx1.length % 2 != 0
+
+        val ex2Number = list[2] as? Number
+            ?: return IncomingMessage.Invalid(
+                reason = "Invalid extranonce2_size at result[2] (expected integer, got ${list[2]?.javaClass?.simpleName ?: "null"})",
+                raw = safeRaw
+            )
+        val ex2Double = ex2Number.toDouble()
+        if (!ex2Double.isFinite() || floor(ex2Double) != ex2Double) {
+            return IncomingMessage.Invalid(
+                reason = "extranonce2_size at result[2] must be an integer (got $ex2Number)",
+                raw = safeRaw
+            )
+        }
+        val extranonce2Size = ex2Double.toInt()
+        if (extranonce2Size !in 1..16) {
+            return IncomingMessage.Invalid(
+                reason = "Unsupported extranonce2_size: $extranonce2Size (expected 1..16)",
+                raw = safeRaw
+            )
+        }
+
+        return IncomingMessage.SubscribeResponse(
+            id = id,
+            subscriptions = subscriptions,
+            extranonce1 = normalizedEx1,
+            extranonce2Size = extranonce2Size,
+            paddedOddLength = paddedOdd,
+            raw = safeRaw
+        )
     }
 
-    private fun parseSetDifficulty(params: List<*>?): IncomingMessage {
+    private fun extractSubscriptionLabels(list: List<*>?): List<String> {
+        if (list == null) return emptyList()
+        val labels = mutableListOf<String>()
+        // Flat tuple format: ["mining.notify", "sub_id"]
+        if (list.size >= 2 && list[0] is String && list[1] is String) {
+            labels.add("${list[0]}:${list[1]}")
+            return labels
+        }
+        // Standard nested tuple format: [["mining.set_difficulty", "id1"], ["mining.notify", "id2"]]
+        for (item in list) {
+            if (item is List<*> && item.isNotEmpty() && item[0] is String) {
+                val method = item[0] as String
+                val subId = item.getOrNull(1)?.toString() ?: ""
+                labels.add(if (subId.isNotEmpty()) "$method:$subId" else method)
+            }
+        }
+        return labels
+    }
+
+    private fun parseRpcId(rawId: Any?): Long? {
+        return when (rawId) {
+            is Number -> {
+                val d = rawId.toDouble()
+                if (d.isFinite() && floor(d) == d) d.toLong() else null
+            }
+            is String -> rawId.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+    private fun parseSetDifficulty(params: List<*>?, safeRaw: String): IncomingMessage {
         val diff = (params?.firstOrNull() as? Number)?.toDouble()
-            ?: return IncomingMessage.Invalid("Invalid mining.set_difficulty param")
+            ?: return IncomingMessage.Invalid("Invalid mining.set_difficulty param", safeRaw)
         if (!diff.isFinite() || diff <= 0.0) {
-            return IncomingMessage.Invalid("Difficulty must be positive and finite")
+            return IncomingMessage.Invalid("Difficulty must be positive and finite", safeRaw)
         }
-        return IncomingMessage.SetDifficulty(diff)
+        return IncomingMessage.SetDifficulty(diff, safeRaw)
     }
 
-    private fun parseNotify(params: List<*>?): IncomingMessage {
+    private fun parseNotify(params: List<*>?, safeRaw: String): IncomingMessage {
         if (params == null || params.size < 9) {
-            return IncomingMessage.Invalid("mining.notify requires 9 parameters")
+            return IncomingMessage.Invalid("mining.notify requires 9 parameters", safeRaw)
         }
         val jobId = (params[0] as? String)?.takeIf { it.isNotBlank() && it.length <= 128 }
-            ?: return IncomingMessage.Invalid("Invalid job_id")
+            ?: return IncomingMessage.Invalid("Invalid job_id", safeRaw)
         val prevHash = (params[1] as? String)?.trim()?.lowercase()
-            ?: return IncomingMessage.Invalid("Invalid prevhash")
+            ?: return IncomingMessage.Invalid("Invalid prevhash", safeRaw)
         val coinb1 = (params[2] as? String)?.trim()?.lowercase()
-            ?: return IncomingMessage.Invalid("Invalid coinb1")
+            ?: return IncomingMessage.Invalid("Invalid coinb1", safeRaw)
         val coinb2 = (params[3] as? String)?.trim()?.lowercase()
-            ?: return IncomingMessage.Invalid("Invalid coinb2")
+            ?: return IncomingMessage.Invalid("Invalid coinb2", safeRaw)
         val rawBranch = params[4] as? List<*>
-            ?: return IncomingMessage.Invalid("Invalid merkle_branch")
+            ?: return IncomingMessage.Invalid("Invalid merkle_branch", safeRaw)
         val version = (params[5] as? String)?.trim()?.lowercase()
-            ?: return IncomingMessage.Invalid("Invalid version")
+            ?: return IncomingMessage.Invalid("Invalid version", safeRaw)
         val nBits = (params[6] as? String)?.trim()?.lowercase()
-            ?: return IncomingMessage.Invalid("Invalid nbits")
+            ?: return IncomingMessage.Invalid("Invalid nbits", safeRaw)
         val nTime = (params[7] as? String)?.trim()?.lowercase()
-            ?: return IncomingMessage.Invalid("Invalid ntime")
+            ?: return IncomingMessage.Invalid("Invalid ntime", safeRaw)
         val cleanJobs = params[8] as? Boolean ?: false
 
         if (!HexUtils.isValidHex(prevHash, 32)) {
-            return IncomingMessage.Invalid("prevhash must be 32-byte hex")
+            return IncomingMessage.Invalid("prevhash must be 32-byte hex", safeRaw)
         }
         if (!HexUtils.isValidHex(coinb1) || !HexUtils.isValidHex(coinb2)) {
-            return IncomingMessage.Invalid("coinbase parts must be valid hex")
+            return IncomingMessage.Invalid("coinbase parts must be valid even-length hex", safeRaw)
         }
         val branches = rawBranch.mapNotNull { (it as? String)?.trim()?.lowercase() }
         if (branches.size != rawBranch.size || branches.any { !HexUtils.isValidHex(it, 32) }) {
-            return IncomingMessage.Invalid("Invalid merkle_branch hex element")
+            return IncomingMessage.Invalid("Invalid merkle_branch hex element", safeRaw)
         }
         if (!HexUtils.isValidHex(version, 4) || !HexUtils.isValidHex(nBits, 4) || !HexUtils.isValidHex(nTime, 4)) {
-            return IncomingMessage.Invalid("version, nbits, and ntime must be 4-byte hex")
+            return IncomingMessage.Invalid("version, nbits, and ntime must be 4-byte hex", safeRaw)
         }
 
         return IncomingMessage.Notify(
@@ -186,16 +303,48 @@ object StratumProtocolParser {
             version = version,
             nBits = nBits,
             nTime = nTime,
-            cleanJobs = cleanJobs
+            cleanJobs = cleanJobs,
+            raw = safeRaw
         )
     }
 
     private fun parseError(errorField: Any?): String? {
         return when (errorField) {
             null -> null
-            is String -> errorField
-            is List<*> -> errorField.getOrNull(1)?.toString() ?: errorField.toString()
-            else -> errorField.toString()
+            is String -> errorField.trim().takeIf { it.isNotEmpty() }
+            is List<*> -> {
+                if (errorField.isEmpty()) {
+                    null
+                } else {
+                    val rawCode = errorField.getOrNull(0)
+                    val codeStr = when (rawCode) {
+                        is Number -> {
+                            val d = rawCode.toDouble()
+                            if (d.isFinite() && floor(d) == d) d.toLong().toString() else rawCode.toString()
+                        }
+                        else -> rawCode?.toString()
+                    }
+                    val msg = errorField.getOrNull(1)?.toString()?.trim()
+                    when {
+                        !msg.isNullOrEmpty() && !codeStr.isNullOrEmpty() -> "[$codeStr] $msg"
+                        !msg.isNullOrEmpty() -> msg
+                        else -> errorField.toString()
+                    }
+                }
+            }
+            else -> errorField.toString().trim().takeIf { it.isNotEmpty() }
+        }
+    }
+
+    fun sanitizeForLog(raw: String, maxChars: Int = 240): String {
+        val singleLine = raw
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .trim()
+        return if (singleLine.length > maxChars) {
+            singleLine.take(maxChars) + "..."
+        } else {
+            singleLine
         }
     }
 
@@ -222,7 +371,8 @@ object StratumProtocolParser {
         notify: IncomingMessage.Notify,
         difficulty: Double,
         extranonce1: String,
-        extranonce2Size: Int
+        extranonce2Size: Int,
+        sessionEpoch: Long = 0L
     ): MiningJob {
         return MiningJob(
             jobId = notify.jobId,
@@ -236,7 +386,8 @@ object StratumProtocolParser {
             cleanJobs = notify.cleanJobs,
             difficulty = difficulty,
             extranonce1 = extranonce1,
-            extranonce2Size = extranonce2Size
+            extranonce2Size = extranonce2Size,
+            sessionEpoch = sessionEpoch
         )
     }
 }

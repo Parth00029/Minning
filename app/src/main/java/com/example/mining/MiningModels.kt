@@ -24,6 +24,7 @@ data class MiningJob(
     val difficulty: Double,
     val extranonce1: String,
     val extranonce2Size: Int,
+    val sessionEpoch: Long = 0L,
     val receivedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -35,6 +36,7 @@ data class FoundShare(
     val displayHashHex: String,
     val difficulty: Double,
     val actualShareDiff: Double,
+    val sessionEpoch: Long = 0L,
     val foundAtMs: Long = System.currentTimeMillis()
 )
 

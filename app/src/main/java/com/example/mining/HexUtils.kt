@@ -85,15 +85,38 @@ object HexUtils {
         return bytesToHex(b)
     }
 
-    /** Encodes an extranonce2 counter as fixed-length little-endian hex bytes. */
+    /** Encodes an extranonce2 counter as fixed-length little-endian hex bytes (1..16 bytes). */
     fun encodeExtranonce2(counter: Long, sizeBytes: Int): String {
-        val out = ByteArray(sizeBytes)
+        val safeSize = sizeBytes.coerceIn(1, 16)
+        val out = ByteArray(safeSize)
         var v = counter
-        for (i in 0 until sizeBytes) {
+        val copyLen = safeSize.coerceAtMost(8)
+        for (i in 0 until copyLen) {
             out[i] = (v and 0xFF).toByte()
             v = v ushr 8
         }
         return bytesToHex(out)
+    }
+
+    /**
+     * Validates and normalizes a hexadecimal string.
+     * Strips surrounding whitespace and an optional leading `0x`/`0X` prefix.
+     * When [padOddLength] is true, an odd-length hex string is left-padded with a single `'0'`
+     * so pools that drop a leading nibble can still decode cleanly to whole bytes.
+     * Returns lowercase hex or null if invalid.
+     */
+    fun normalizeHexString(raw: String, padOddLength: Boolean = false): String? {
+        var s = raw.trim()
+        if (s.startsWith("0x", ignoreCase = true)) {
+            s = s.substring(2)
+        }
+        if (s.isEmpty()) return null
+        if (!s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        if (s.length % 2 != 0) {
+            if (!padOddLength) return null
+            s = "0$s"
+        }
+        return s.lowercase()
     }
 
     fun isValidHex(input: String, exactBytes: Int? = null): Boolean {
