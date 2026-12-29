@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.mining.FoundShare
+import com.example.mining.MiningStatus
 import com.example.stratum.StratumClient
 import com.example.stratum.StratumEndpoint
 import com.example.stratum.StratumLineFramer
@@ -13,6 +14,8 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -335,17 +338,95 @@ class StratumProtocolTest {
                 waited++
             }
             val allLogs = client.logs.value.joinToString("\n") { it.message }
+            assertTrue(allLogs.contains(StratumClient.CLIENT_BUILD_MARKER))
             assertTrue(allLogs.contains("SUBSCRIBE_SENT"))
             assertTrue(allLogs.contains("SUBSCRIBE_RESPONSE_RECEIVED"))
             assertTrue(allLogs.contains("SUBSCRIBE_PARSE_FAILED"))
             assertTrue(allLogs.contains("not-hex!"))
             assertFalse(allLogs.contains("AUTHORIZE_SENT"))
+            assertFalse("Deterministic subscribe parse failure must not spin into reconnect loop", allLogs.contains("RECONNECTING"))
             assertFalse("Must not send mining.authorize after invalid subscribe", sawAuthorize)
+            assertEquals(MiningStatus.DISCONNECTED, client.status.value)
             assertNull(client.currentJob.value)
         } finally {
             client.disconnect()
             scope.cancel()
             serverSocket.close()
+        }
+    }
+
+    @Test
+    fun `rapid consecutive connect calls supersede prior session cleanly`() = runBlocking {
+        val server1 = ServerSocket(0)
+        val server2 = ServerSocket(0)
+        val server1Accepted = AtomicInteger(0)
+        val server2Accepted = AtomicInteger(0)
+        val prevHash = "33".repeat(32)
+        val branch = "44".repeat(32)
+        val releaseServer2 = CountDownLatch(1)
+
+        val t1 = Thread {
+            try {
+                server1.accept().use {
+                    server1Accepted.incrementAndGet()
+                    // Hold connection open briefly to simulate a slow handshake/response
+                    Thread.sleep(400)
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val t2 = Thread {
+            try {
+                server2.accept().use { s2 ->
+                    server2Accepted.incrementAndGet()
+                    val reader = BufferedReader(InputStreamReader(s2.getInputStream(), StandardCharsets.UTF_8))
+                    val writer = BufferedWriter(OutputStreamWriter(s2.getOutputStream(), StandardCharsets.UTF_8))
+                    reader.readLine() ?: return@use
+                    writer.write("""{"id":1,"result":[[["mining.notify","s2"]],"aabbccdd",8],"error":null}""" + "\n")
+                    writer.write("""{"id":null,"method":"mining.set_difficulty","params":[1024]}""" + "\n")
+                    writer.write("""{"id":null,"method":"mining.notify","params":["job-new","$prevHash","010000","020000",["$branch"],"20000000","1a44b9f2","65000002",true]}""" + "\n")
+                    writer.flush()
+                    reader.readLine() ?: return@use
+                    writer.write("""{"id":2,"result":true,"error":null}""" + "\n")
+                    writer.flush()
+                    releaseServer2.await()
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = StratumClient(scope, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
+        try {
+            client.connect(StratumEndpoint("127.0.0.1", server1.localPort, false, "w1", "x"))
+            delay(20)
+            client.connect(StratumEndpoint("127.0.0.1", server2.localPort, false, "w2", "x"))
+
+            var waited = 0
+            while (client.currentJob.value == null && waited < 60) {
+                delay(50)
+                waited++
+            }
+            val activeJob = client.currentJob.value
+            assertNotNull("Second connection must complete and publish job", activeJob)
+            assertEquals("job-new", activeJob!!.jobId)
+            assertEquals("aabbccdd", activeJob.extranonce1)
+            assertEquals(8, activeJob.extranonce2Size)
+            assertEquals(MiningStatus.CONNECTED, client.status.value)
+            assertEquals(1, server2Accepted.get())
+            // Give superseded thread time to finish cleanup and verify it did NOT wipe active session
+            delay(550)
+            assertEquals(MiningStatus.CONNECTED, client.status.value)
+            assertEquals("job-new", client.currentJob.value?.jobId)
+        } finally {
+            releaseServer2.countDown()
+            client.disconnect()
+            scope.cancel()
+            server1.close()
+            server2.close()
+            t1.join(500)
+            t2.join(500)
         }
     }
 }

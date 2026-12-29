@@ -88,6 +88,7 @@ class StratumClient(
     private val sessionEpoch = AtomicLong(0L)
     private val userWantsConnection = AtomicBoolean(false)
     private val writeMutex = Mutex()
+    private val lifecycleLock = Any()
     private val activeJobIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingSubmits = ConcurrentHashMap<Long, Pair<FoundShare, Long>>()
     private val authId = AtomicLong(-1L)
@@ -98,6 +99,9 @@ class StratumClient(
 
     @Volatile
     private var endpoint: StratumEndpoint? = null
+
+    @Volatile
+    private var inFlightSocket: Socket? = null
 
     @Volatile
     private var socket: Socket? = null
@@ -138,84 +142,110 @@ class StratumClient(
             return
         }
 
-        // Prevent duplicate uncontrolled connection loops
-        disconnectInternal(resetReconnectCount = true)
-        val connEpoch = connectionEpoch.incrementAndGet()
-        val guardToken = connectGuard.incrementAndGet()
-        endpoint = config.copy(host = cleanHost)
-        userWantsConnection.set(true)
-        _lastError.value = null
+        // Atomically supersede any previous connection attempt so only one runs at a time.
+        val connEpoch: Long
+        val guardToken: Int
+        val socketsToClose: Triple<Socket?, Socket?, BufferedWriter?>
+        val jobToCancel: Job?
+        synchronized(lifecycleLock) {
+            userWantsConnection.set(false)
+            connEpoch = connectionEpoch.incrementAndGet()
+            sessionEpoch.incrementAndGet()
+            guardToken = connectGuard.incrementAndGet()
+            jobToCancel = connectionLoopJob
+            connectionLoopJob = null
+            socketsToClose = Triple(inFlightSocket, socket, writer)
+            inFlightSocket = null
+            socket = null
+            writer = null
+            resetSessionState(clearJob = true)
+            _reconnectCount.value = 0
+            endpoint = config.copy(host = cleanHost)
+            userWantsConnection.set(true)
+            _lastError.value = null
+            _status.value = MiningStatus.AUTHENTICATING
 
-        connectionLoopJob = scope.launch(Dispatchers.IO) {
-            var backoffMs = 2_000L
-            while (
-                isActive &&
-                userWantsConnection.get() &&
-                connectionEpoch.get() == connEpoch &&
-                connectGuard.get() == guardToken
-            ) {
-                val target = endpoint ?: break
-                val thisSessionEpoch = sessionEpoch.incrementAndGet()
-                var sessionEstablishedCleanly = false
-                try {
-                    _status.value = if (_reconnectCount.value > 0) {
-                        MiningStatus.RECONNECTING
-                    } else {
-                        MiningStatus.AUTHENTICATING
-                    }
-                    if (_reconnectCount.value > 0) {
-                        appendLog("SYS", "RECONNECTING to ${target.host}:${target.port} (TLS=${target.useTls}, attempt=${_reconnectCount.value})")
-                    } else {
-                        appendLog("SYS", "Connecting to ${target.host}:${target.port} (TLS=${target.useTls})...")
+            connectionLoopJob = scope.launch(Dispatchers.IO) {
+                var backoffMs = 2_000L
+                while (
+                    isActive &&
+                    userWantsConnection.get() &&
+                    connectionEpoch.get() == connEpoch &&
+                    connectGuard.get() == guardToken
+                ) {
+                    val target = endpoint ?: break
+                    val thisSessionEpoch = sessionEpoch.incrementAndGet()
+                    var sessionEstablishedCleanly = false
+                    try {
+                        _status.value = if (_reconnectCount.value > 0) {
+                            MiningStatus.RECONNECTING
+                        } else {
+                            MiningStatus.AUTHENTICATING
+                        }
+                        if (_reconnectCount.value > 0) {
+                            appendLog("SYS", "RECONNECTING epoch=$connEpoch session=$thisSessionEpoch to ${target.host}:${target.port} (TLS=${target.useTls}, attempt=${_reconnectCount.value}, build=$CLIENT_BUILD_MARKER)")
+                        } else {
+                            appendLog("SYS", "CONNECT_START epoch=$connEpoch session=$thisSessionEpoch ${target.host}:${target.port} (TLS=${target.useTls}, build=$CLIENT_BUILD_MARKER)")
+                        }
+
+                        sessionEstablishedCleanly = openAndRunSession(target, connEpoch, thisSessionEpoch)
+                        if (sessionEstablishedCleanly) {
+                            backoffMs = 2_000L
+                        }
+                    } catch (e: SocketTimeoutException) {
+                        val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
+                        if (!activeDisconnect) {
+                            val msg = "Read/connect timeout: ${e.message ?: "no data received within ${readTimeoutMs / 1000}s"}"
+                            _lastError.value = msg
+                            appendLog("ERR", "CONNECTION_CLOSED epoch=$connEpoch $msg")
+                        }
+                    } catch (e: SSLException) {
+                        val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
+                        if (!activeDisconnect) {
+                            val msg = "TLS error: ${e.message ?: e.javaClass.simpleName}"
+                            _lastError.value = msg
+                            appendLog("ERR", "CONNECTION_CLOSED epoch=$connEpoch $msg")
+                        }
+                    } catch (e: Exception) {
+                        val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
+                        if (!activeDisconnect) {
+                            val msg = e.message ?: e.javaClass.simpleName
+                            _lastError.value = "Pool connection error: $msg"
+                            appendLog("ERR", "CONNECTION_CLOSED epoch=$connEpoch error: $msg")
+                        }
+                    } finally {
+                        if (connectionEpoch.get() == connEpoch) {
+                            val wasAuthorized = authorized
+                            resetSessionState(clearJob = true)
+                            closeSocketQuietly(connEpoch)
+                            if (wasAuthorized && userWantsConnection.get()) {
+                                appendLog("SYS", "CONNECTION_CLOSED session=$thisSessionEpoch ended; stale jobs cleared.")
+                            }
+                        } else {
+                            appendLog("SYS", "STALE_SESSION_CLEANED epoch=$connEpoch session=$thisSessionEpoch")
+                        }
                     }
 
-                    sessionEstablishedCleanly = openAndRunSession(target, connEpoch, thisSessionEpoch)
-                    if (sessionEstablishedCleanly) {
-                        backoffMs = 2_000L
+                    if (userWantsConnection.get() && connectionEpoch.get() == connEpoch && isActive) {
+                        _reconnectCount.value += 1
+                        _status.value = MiningStatus.RECONNECTING
+                        appendLog("SYS", "RECONNECTING in ${backoffMs / 1000}s (backoff)...")
+                        delay(backoffMs)
+                        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                     }
-                } catch (e: SocketTimeoutException) {
-                    val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
-                    if (!activeDisconnect) {
-                        val msg = "Read/connect timeout: ${e.message ?: "no data received within ${readTimeoutMs / 1000}s"}"
-                        _lastError.value = msg
-                        appendLog("ERR", "CONNECTION_CLOSED $msg")
-                    }
-                } catch (e: SSLException) {
-                    val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
-                    if (!activeDisconnect) {
-                        val msg = "TLS error: ${e.message ?: e.javaClass.simpleName}"
-                        _lastError.value = msg
-                        appendLog("ERR", "CONNECTION_CLOSED $msg")
-                    }
-                } catch (e: Exception) {
-                    val activeDisconnect = !userWantsConnection.get() || connectionEpoch.get() != connEpoch
-                    if (!activeDisconnect) {
-                        val msg = e.message ?: e.javaClass.simpleName
-                        _lastError.value = "Pool connection error: $msg"
-                        appendLog("ERR", "CONNECTION_CLOSED error: $msg")
-                    }
-                } finally {
-                    val wasAuthorized = authorized
-                    resetSessionState(clearJob = true)
-                    closeSocketQuietly()
-                    if (wasAuthorized && userWantsConnection.get() && connectionEpoch.get() == connEpoch) {
-                        appendLog("SYS", "CONNECTION_CLOSED session=$thisSessionEpoch ended; stale jobs cleared.")
-                    }
-                }
-
-                if (userWantsConnection.get() && connectionEpoch.get() == connEpoch && isActive) {
-                    _reconnectCount.value += 1
-                    _status.value = MiningStatus.RECONNECTING
-                    appendLog("SYS", "RECONNECTING in ${backoffMs / 1000}s (backoff)...")
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                 }
             }
         }
+        // Cancel previous loop and close superseded sockets outside the lock to prevent stalls.
+        jobToCancel?.cancel()
+        closeQuietly(socketsToClose.first, null)
+        closeQuietly(socketsToClose.second, socketsToClose.third)
     }
 
     fun disconnect() {
-        val hadActive = userWantsConnection.get() || isSocketWritable()
+        val hadActive = synchronized(lifecycleLock) {
+            userWantsConnection.get() || inFlightSocket != null || isSocketWritable()
+        }
         disconnectInternal(resetReconnectCount = false)
         if (hadActive) {
             appendLog("SYS", "CONNECTION_CLOSED Disconnected by user.")
@@ -309,89 +339,120 @@ class StratumClient(
             tcpNoDelay = true
             keepAlive = true
         }
-        rawSocket.connect(InetSocketAddress(target.host, target.port), connectTimeoutMs)
-        rawSocket.soTimeout = readTimeoutMs
-
-        val finalSocket: Socket = if (target.useTls) {
-            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-            val sslSocket = sslFactory.createSocket(rawSocket, target.host, target.port, true) as SSLSocket
-            val sslParams = sslSocket.sslParameters
-            sslParams.endpointIdentificationAlgorithm = "HTTPS"
-            if (!isIpLiteral(target.host)) {
-                try {
-                    sslParams.serverNames = listOf(SNIHostName(target.host))
-                } catch (_: IllegalArgumentException) {
-                    // Proceed with default hostname verification if SNI hostname syntax rejected
-                }
-            }
-            sslSocket.sslParameters = sslParams
-            sslSocket.startHandshake()
-
-            val hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
-            if (!hostnameVerifier.verify(target.host, sslSocket.session)) {
-                sslSocket.close()
-                throw SecurityException("TLS hostname verification failed for ${target.host}")
-            }
-            val certSummary = try {
-                val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
-                leaf?.subjectX500Principal?.name?.take(80) ?: "verified"
-            } catch (_: Exception) {
-                "verified"
-            }
-            appendLog(
-                "SYS",
-                "TLS_CONNECTED ${target.host}:${target.port} protocol=${sslSocket.session.protocol} cipher=${sslSocket.session.cipherSuite} cert='$certSummary'"
-            )
-            sslSocket
-        } else {
-            appendLog("SYS", "TCP_CONNECTED ${target.host}:${target.port}")
-            rawSocket
+        if (!registerInFlightSocket(rawSocket, connEpoch, thisSessionEpoch)) {
+            closeQuietly(rawSocket, null)
+            appendLog("SYS", "STALE_SESSION_IGNORED epoch=$connEpoch before TCP connect")
+            return false
         }
 
-        socket = finalSocket
-        val outWriter = BufferedWriter(OutputStreamWriter(finalSocket.getOutputStream(), StandardCharsets.UTF_8))
-        writer = outWriter
-        val framer = StratumLineFramer(finalSocket.getInputStream())
-
-        _status.value = MiningStatus.AUTHENTICATING
-        val subId = sessionRpcId.getAndIncrement()
-        subscribeId.set(subId)
-        subscribeSentAtMs.set(System.currentTimeMillis())
-        sendLine(StratumProtocolParser.buildSubscribe(subId))
-        appendLog("TX", "SUBSCRIBE_SENT id=$subId method=mining.subscribe")
-
-        var wasHealthy = false
-        while (
-            userWantsConnection.get() &&
-            connectionEpoch.get() == connEpoch &&
-            !finalSocket.isClosed
-        ) {
-            val line = framer.readLine() ?: run {
-                if (userWantsConnection.get() && connectionEpoch.get() == connEpoch) {
-                    appendLog("SYS", "CONNECTION_CLOSED Remote pool closed the connection (EOF).")
-                }
-                break
+        var localSocket: Socket = rawSocket
+        var localWriter: BufferedWriter? = null
+        try {
+            rawSocket.connect(InetSocketAddress(target.host, target.port), connectTimeoutMs)
+            rawSocket.soTimeout = readTimeoutMs
+            if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+                appendLog("SYS", "STALE_SESSION_IGNORED epoch=$connEpoch after TCP connect")
+                return false
             }
-            if (line.isNotBlank()) {
-                handleIncomingLine(line, target, thisSessionEpoch)
-                if (authorized) {
-                    wasHealthy = true
+
+            val finalSocket: Socket = if (target.useTls) {
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val sslSocket = sslFactory.createSocket(rawSocket, target.host, target.port, true) as SSLSocket
+                sslSocket.soTimeout = readTimeoutMs
+                localSocket = sslSocket
+                if (!replaceInFlightSocket(rawSocket, sslSocket, connEpoch, thisSessionEpoch)) {
+                    appendLog("SYS", "STALE_SESSION_IGNORED epoch=$connEpoch before TLS handshake")
+                    return false
+                }
+                val sslParams = sslSocket.sslParameters
+                sslParams.endpointIdentificationAlgorithm = "HTTPS"
+                if (!isIpLiteral(target.host)) {
+                    try {
+                        sslParams.serverNames = listOf(SNIHostName(target.host))
+                    } catch (_: IllegalArgumentException) {
+                        // Proceed with default hostname verification if SNI hostname syntax rejected
+                    }
+                }
+                sslSocket.sslParameters = sslParams
+                sslSocket.startHandshake()
+
+                if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+                    appendLog("SYS", "STALE_SESSION_IGNORED epoch=$connEpoch after TLS handshake")
+                    return false
+                }
+
+                val hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+                if (!hostnameVerifier.verify(target.host, sslSocket.session)) {
+                    throw SecurityException("TLS hostname verification failed for ${target.host}")
+                }
+                val certSummary = try {
+                    val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
+                    leaf?.subjectX500Principal?.name?.take(80) ?: "verified"
+                } catch (_: Exception) {
+                    "verified"
+                }
+                appendLog(
+                    "SYS",
+                    "TLS_CONNECTED epoch=$connEpoch ${target.host}:${target.port} protocol=${sslSocket.session.protocol} cipher=${sslSocket.session.cipherSuite} cert='$certSummary' build=$CLIENT_BUILD_MARKER"
+                )
+                sslSocket
+            } else {
+                appendLog("SYS", "TCP_CONNECTED epoch=$connEpoch ${target.host}:${target.port} build=$CLIENT_BUILD_MARKER")
+                rawSocket
+            }
+
+            val outWriter = BufferedWriter(OutputStreamWriter(finalSocket.getOutputStream(), StandardCharsets.UTF_8))
+            localWriter = outWriter
+            if (!promoteInFlightSocket(finalSocket, outWriter, connEpoch, thisSessionEpoch)) {
+                appendLog("SYS", "STALE_SESSION_IGNORED epoch=$connEpoch before stream promotion")
+                return false
+            }
+
+            val framer = StratumLineFramer(finalSocket.getInputStream())
+
+            _status.value = MiningStatus.AUTHENTICATING
+            val subId = sessionRpcId.getAndIncrement()
+            subscribeId.set(subId)
+            subscribeSentAtMs.set(System.currentTimeMillis())
+            sendLine(StratumProtocolParser.buildSubscribe(subId))
+            appendLog("TX", "SUBSCRIBE_SENT epoch=$connEpoch id=$subId method=mining.subscribe")
+
+            var wasHealthy = false
+            while (isEpochActive(connEpoch, thisSessionEpoch) && !finalSocket.isClosed) {
+                val line = framer.readLine() ?: run {
+                    if (isEpochActive(connEpoch, thisSessionEpoch)) {
+                        appendLog("SYS", "CONNECTION_CLOSED epoch=$connEpoch Remote pool closed the connection (EOF).")
+                    }
+                    break
+                }
+                if (line.isNotBlank() && isEpochActive(connEpoch, thisSessionEpoch)) {
+                    handleIncomingLine(line, target, connEpoch, thisSessionEpoch)
+                    if (authorized) {
+                        wasHealthy = true
+                    }
                 }
             }
+
+            return wasHealthy
+        } finally {
+            clearInFlightIfSame(localSocket)
+            closeQuietly(localSocket, localWriter)
         }
-
-        return wasHealthy
     }
 
     private suspend fun handleIncomingLine(
         line: String,
         target: StratumEndpoint,
+        connEpoch: Long,
         thisSessionEpoch: Long
     ) {
-        val redactions = if (target.password.isNotEmpty() && target.password != "x") {
-            listOf(target.password)
-        } else {
-            emptyList()
+        if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+            return
+        }
+        val redactions = buildList {
+            if (target.password.isNotEmpty() && target.password != "x") {
+                add(target.password)
+            }
         }
         val currentSubscribeId = if (!subscribed) subscribeId.get() else null
 
@@ -401,11 +462,14 @@ class StratumClient(
         if (currentSubscribeId != null && peekedId == currentSubscribeId) {
             appendLog(
                 "RX",
-                "SUBSCRIBE_RESPONSE_RECEIVED id=$peekedId raw=${StratumProtocolParser.sanitizeForLog(line, sensitiveValues = redactions)}"
+                "SUBSCRIBE_RESPONSE_RECEIVED epoch=$connEpoch id=$peekedId raw=${StratumProtocolParser.sanitizeForLog(line, maxChars = 512, sensitiveValues = redactions)}"
             )
         }
 
         val msg = StratumProtocolParser.parseLine(line, currentSubscribeId, redactions)
+        if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+            return
+        }
         when (msg) {
             is StratumProtocolParser.IncomingMessage.SubscribeResponse -> {
                 val rtt = (System.currentTimeMillis() - subscribeSentAtMs.get()).coerceAtLeast(1L)
@@ -437,8 +501,10 @@ class StratumClient(
                     subscribeId.get() -> {
                         val err = msg.errorMessage ?: "Pool rejected mining.subscribe."
                         _lastError.value = "Subscribe failed: $err"
-                        appendLog("ERR", "SUBSCRIBE_FAILED id=${msg.id}: $err raw=${msg.raw}")
-                        closeSocketQuietly()
+                        appendLog("ERR", "SUBSCRIBE_FAILED epoch=$connEpoch id=${msg.id}: $err raw=${msg.raw}")
+                        userWantsConnection.set(false)
+                        _status.value = MiningStatus.DISCONNECTED
+                        closeSocketQuietly(connEpoch)
                     }
 
                     authId.get() -> {
@@ -462,7 +528,7 @@ class StratumClient(
                             appendLog("ERR", "AUTHORIZE_FAILED id=${msg.id}: $err raw=${msg.raw}")
                             userWantsConnection.set(false)
                             _status.value = MiningStatus.DISCONNECTED
-                            closeSocketQuietly()
+                            closeSocketQuietly(connEpoch)
                         }
                     }
 
@@ -562,10 +628,12 @@ class StratumClient(
                     _lastError.value = "Subscribe parse error: ${msg.reason}"
                     appendLog(
                         "ERR",
-                        "SUBSCRIBE_PARSE_FAILED id=${msg.matchedId}: ${msg.reason}${if (msg.raw.isNotEmpty()) " | raw=${msg.raw}" else ""}"
+                        "SUBSCRIBE_PARSE_FAILED epoch=$connEpoch id=${msg.matchedId}: ${msg.reason}${if (msg.raw.isNotEmpty()) " | raw=${msg.raw}" else ""}"
                     )
-                    // Close promptly instead of waiting idle for the pool to drop the socket.
-                    closeSocketQuietly()
+                    // Deterministic parse failure: stop reconnecting endlessly so the real error stays visible.
+                    userWantsConnection.set(false)
+                    _status.value = MiningStatus.DISCONNECTED
+                    closeSocketQuietly(connEpoch)
                 } else {
                     appendLog(
                         "ERR",
@@ -651,25 +719,105 @@ class StratumClient(
         }
     }
 
-    private fun disconnectInternal(resetReconnectCount: Boolean) {
-        userWantsConnection.set(false)
-        connectionEpoch.incrementAndGet()
-        sessionEpoch.incrementAndGet()
-        connectionLoopJob?.cancel()
-        connectionLoopJob = null
-        resetSessionState(clearJob = true)
-        closeSocketQuietly()
-        _status.value = MiningStatus.DISCONNECTED
-        if (resetReconnectCount) {
-            _reconnectCount.value = 0
+    private fun isEpochActive(connEpoch: Long, thisSessionEpoch: Long): Boolean {
+        return userWantsConnection.get() &&
+            connectionEpoch.get() == connEpoch &&
+            sessionEpoch.get() == thisSessionEpoch
+    }
+
+    private fun registerInFlightSocket(candidate: Socket, connEpoch: Long, thisSessionEpoch: Long): Boolean {
+        return synchronized(lifecycleLock) {
+            if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+                false
+            } else {
+                inFlightSocket = candidate
+                true
+            }
         }
     }
 
-    private fun closeSocketQuietly() {
-        val s = socket
-        val w = writer
-        socket = null
-        writer = null
+    private fun replaceInFlightSocket(oldSocket: Socket, newSocket: Socket, connEpoch: Long, thisSessionEpoch: Long): Boolean {
+        return synchronized(lifecycleLock) {
+            if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+                false
+            } else {
+                if (inFlightSocket === oldSocket) {
+                    inFlightSocket = newSocket
+                }
+                true
+            }
+        }
+    }
+
+    private fun promoteInFlightSocket(
+        readySocket: Socket,
+        readyWriter: BufferedWriter,
+        connEpoch: Long,
+        thisSessionEpoch: Long
+    ): Boolean {
+        return synchronized(lifecycleLock) {
+            if (!isEpochActive(connEpoch, thisSessionEpoch)) {
+                false
+            } else {
+                if (inFlightSocket === readySocket) {
+                    inFlightSocket = null
+                }
+                socket = readySocket
+                writer = readyWriter
+                true
+            }
+        }
+    }
+
+    private fun clearInFlightIfSame(target: Socket) {
+        synchronized(lifecycleLock) {
+            if (inFlightSocket === target) {
+                inFlightSocket = null
+            }
+        }
+    }
+
+    private fun disconnectInternal(resetReconnectCount: Boolean) {
+        val jobToCancel: Job?
+        val socketsToClose: Triple<Socket?, Socket?, BufferedWriter?>
+        synchronized(lifecycleLock) {
+            userWantsConnection.set(false)
+            connectionEpoch.incrementAndGet()
+            sessionEpoch.incrementAndGet()
+            jobToCancel = connectionLoopJob
+            connectionLoopJob = null
+            socketsToClose = Triple(inFlightSocket, socket, writer)
+            inFlightSocket = null
+            socket = null
+            writer = null
+            resetSessionState(clearJob = true)
+            _status.value = MiningStatus.DISCONNECTED
+            if (resetReconnectCount) {
+                _reconnectCount.value = 0
+            }
+        }
+        jobToCancel?.cancel()
+        closeQuietly(socketsToClose.first, null)
+        closeQuietly(socketsToClose.second, socketsToClose.third)
+    }
+
+    private fun closeSocketQuietly(expectedEpoch: Long) {
+        val socketsToClose: Triple<Socket?, Socket?, BufferedWriter?> = synchronized(lifecycleLock) {
+            if (connectionEpoch.get() != expectedEpoch) {
+                Triple(null, null, null)
+            } else {
+                val snap = Triple(inFlightSocket, socket, writer)
+                inFlightSocket = null
+                socket = null
+                writer = null
+                snap
+            }
+        }
+        closeQuietly(socketsToClose.first, null)
+        closeQuietly(socketsToClose.second, socketsToClose.third)
+    }
+
+    private fun closeQuietly(s: Socket?, w: BufferedWriter?) {
         try {
             s?.close()
         } catch (_: Exception) {
@@ -690,5 +838,9 @@ class StratumClient(
         _logs.update { current ->
             if (current.size >= 250) current.drop(current.size - 249) + entry else current + entry
         }
+    }
+
+    companion object {
+        const val CLIENT_BUILD_MARKER = "stratum-lifecycle-v2"
     }
 }

@@ -28,6 +28,7 @@ import com.example.stratum.StratumEndpoint
 import com.example.wallet.AddressValidationResult
 import com.example.wallet.BitcoinAddressValidator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -120,6 +121,9 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
 
     @Volatile
     private var lastSampleDbWriteMs = 0L
+
+    @Volatile
+    private var pendingConnectJob: Job? = null
 
     private val miningEngine = Sha256dMiningEngine(
         onShareFound = { share: FoundShare ->
@@ -431,7 +435,8 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
             stratumClient.appendLog("ERR", "Internet connection unavailable; waiting to connect...")
         }
 
-        viewModelScope.launch {
+        pendingConnectJob?.cancel()
+        pendingConnectJob = viewModelScope.launch {
             sessionAccepted = 0
             sessionRejected = 0
             sessionStale = 0
@@ -477,6 +482,8 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun stopMining(reason: String = "Stopped by user") {
+        pendingConnectJob?.cancel()
+        pendingConnectJob = null
         val sessionId = currentSessionId
         val totalHashes = miningEngine.getTotalHashes()
         val avgHs = miningEngine.getAverageHashrateHs()
@@ -514,7 +521,8 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun connectPoolOnly(pool: PoolConfigEntity) {
-        viewModelScope.launch {
+        pendingConnectJob?.cancel()
+        pendingConnectJob = viewModelScope.launch {
             selectActivePool(pool.id)
             val password = repository.getPoolPassword(pool.id)
             stratumClient.connect(
@@ -530,6 +538,8 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun disconnectPool() {
+        pendingConnectJob?.cancel()
+        pendingConnectJob = null
         if (_liveState.value.isMiningRequested) {
             stopMining("Pool disconnected by user")
         } else {
@@ -781,6 +791,8 @@ class SatoshiMinerViewModel(application: Application) : AndroidViewModel(applica
 
     override fun onCleared() {
         super.onCleared()
+        pendingConnectJob?.cancel()
+        pendingConnectJob = null
         MiningForegroundService.onStopRequested = null
         miningEngine.stop()
         stratumClient.disconnect()
