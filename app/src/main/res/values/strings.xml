@@ -1,0 +1,60 @@
+<resources>
+    <string name="app_name">SatoshiMiner</string>
+    <string name="app_tagline">Real Stratum V1 SHA-256d Miner</string>
+
+    <!-- Navigation -->
+    <string name="nav_mine">Mine</string>
+    <string name="nav_earnings">Earnings</string>
+    <string name="nav_pool">Pool</string>
+    <string name="nav_wallet">Wallet</string>
+
+    <!-- Mining Status -->
+    <string name="status_disconnected">DISCONNECTED</string>
+    <string name="status_reconnecting">RECONNECTING</string>
+    <string name="status_authenticating">AUTHENTICATING</string>
+    <string name="status_connected">CONNECTED</string>
+    <string name="status_mining_active">MINING ACTIVE</string>
+    <string name="status_paused_thermal">PAUSED (THERMAL)</string>
+    <string name="status_paused_idle">PAUSED (NOT IDLE)</string>
+    <string name="status_paused_manual">PAUSED</string>
+
+    <!-- Common Actions -->
+    <string name="action_start_mining">Start Mining</string>
+    <string name="action_stop_mining">Stop Mining</string>
+    <string name="action_connect_pool">Connect Pool</string>
+    <string name="action_disconnect_pool">Disconnect</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_verify_tx">Verify TXID</string>
+    <string name="action_run_selftest">Run SHA-256d Self-Test</string>
+    <string name="action_record_earning">Log Pool Credit</string>
+    <string name="action_record_payout">Log Payout</string>
+    <string name="action_clear_logs">Clear Logs</string>
+
+    <!-- Transparency Notice -->
+    <string name="hero_banner_cd">Dark ASIC silicon hardware banner</string>
+    <string name="notice_no_fake_data">All metrics derive from live SHA-256d hashing and real Stratum pool responses. CPU mining on mobile devices yields very low hashrate relative to ASIC pools; no rewards are simulated.</string>
+    <string name="wallet_security_warning">Never enter seed phrases, recovery words, or private keys. SatoshiMiner only accepts public payout addresses or Lightning destinations.</string>
+    <string name="wallet_not_connected_note">Saving an address validates its checksum only. It does not connect to or control your wallet.</string>
+
+    <!-- Section Titles -->
+    <string name="section_mining_overview">Mining Overview</string>
+    <string name="section_hardware_monitoring">Hardware Monitoring</string>
+    <string name="section_network_monitoring">Network Monitoring</string>
+    <string name="section_cpu_management">CPU Resource Limit</string>
+    <string name="section_earnings_overview">Satoshi Earnings Ledger</string>
+    <string name="section_payout_policy">Pool Payout Policy</string>
+    <string name="section_payout_history">Payout History</string>
+    <string name="section_pool_profiles">Stratum V1 Pool Profiles</string>
+    <string name="section_stratum_console">Stratum Protocol Console</string>
+    <string name="section_sha256_selftest">SHA-256d Vector Verifier</string>
+    <string name="section_wallet_config">Wallet Configuration</string>
+    <string name="section_safety_controls">Safety &amp; Background Limits</string>
+    <string name="section_session_history">Mining Session History</string>
+
+    <!-- Notification -->
+    <string name="notification_channel_name">SatoshiMiner Active Session</string>
+    <string name="notification_channel_desc">Shows live status while user-authorized mining is running.</string>
+    <string name="notification_title">SatoshiMiner Active</string>
+    <string name="notification_stop_action">Stop</string>
+</resources>

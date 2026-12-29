@@ -1,0 +1,6 @@
+{
+  "name": "SatoshiMiner",
+  "description": "Real Stratum V1 Bitcoin SHA-256d mining monitor, share tracker, wallet validator, and high-precision Satoshi micro-payout ledger.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
